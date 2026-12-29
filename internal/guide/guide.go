@@ -35,10 +35,10 @@ Field & index access:
   app  = ct.docker("app")            # docker exec
 
 Target methods:
-  t.exec(cmd, timeout="30s", on_timeout="kill"|"detach", effect="@readonly"|"@compensable"|"@irreversible", undo="...")
-      -> Lines (or RunningHandle if timed out with on_timeout="detach")
-  t.run(cmd, timeout="60s", on_timeout="detach")
-      -> RunningHandle (detaches immediately if timeout omitted)
+  t.exec(cmd, timeout="30s", on_timeout="kill"|"detach", effect="@compensable"|"@readonly"|"@irreversible", undo="...")
+      -> Lines (or RunningHandle if timed out with on_timeout="detach"); defaults to @compensable
+  t.run(cmd, timeout="60s", on_timeout="detach", effect="@compensable"|"@readonly"|"@irreversible")
+      -> RunningHandle (detaches immediately if timeout omitted); defaults to @compensable
   t.read(path)                       -> Lines   (@readonly)
   t.write(path, content, dry_run=false) -> Exit (@compensable; @readonly if dry_run=true)
   t.ls(path=".")                     -> Table(name, type, size, mode) (@readonly)

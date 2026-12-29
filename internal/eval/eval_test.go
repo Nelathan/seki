@@ -36,8 +36,17 @@ emit(ooms)
 	if len(res.Receipts) != 4 {
 		t.Fatalf("expected 4 receipts, got %d: %v", len(res.Receipts), res.Receipts)
 	}
-	if !strings.Contains(res.Receipts[1], "logs: Lines(5 lines,") {
-		t.Fatalf("unexpected logs receipt: %s", res.Receipts[1])
+	if !strings.Contains(res.Receipts[1], "logs: Lines(5 lines,") || !strings.Contains(res.Receipts[1], "@compensable") {
+		t.Fatalf("unexpected logs receipt (expected @compensable default): %s", res.Receipts[1])
+	}
+	// Verify explicit effect="@readonly" opt-out works and stays out of effect_log.
+	beforeEff := len(ev.Store.ListEffects())
+	resRO := ev.EvalCell(ctx, `ro = host.exec("echo hi", effect="@readonly")`)
+	if resRO.Failure != nil || !strings.Contains(resRO.Receipts[0], "@readonly") {
+		t.Fatalf("expected @readonly opt-out, got: %+v %+v", resRO.Receipts, resRO.Failure)
+	}
+	if len(ev.Store.ListEffects()) != beforeEff {
+		t.Fatalf("explicit @readonly exec should not append to effect_log")
 	}
 	if !strings.Contains(res.Receipts[3], "n: Int(2)") {
 		t.Fatalf("unexpected count receipt: %s", res.Receipts[3])

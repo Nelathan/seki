@@ -593,7 +593,7 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		if ot, ok := kw["on_timeout"]; ok {
 			onTimeout = val.ScalarString(ot)
 		}
-		effect := val.EffectReadonly
+		effect := val.EffectCompensable
 		if efv, ok := kw["effect"]; ok {
 			switch val.ScalarString(efv) {
 			case "@compensable", "compensable":
