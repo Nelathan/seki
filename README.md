@@ -1,3 +1,5 @@
+![seki — Typed Roll-Forward Agent REPL](https://raw.githubusercontent.com/Nelathan/seki/main/assets/banner.jpg)
+
 # seki
 
 **A minimal, typed, roll-forward orchestration REPL for LLM agents operating on
