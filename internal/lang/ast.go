@@ -1,6 +1,9 @@
 package lang
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Span locates a token or AST node in the cell source (1-based line/col).
 type Span struct {
@@ -99,12 +102,21 @@ type BoolLit struct {
 func (e *BoolLit) exprNode() {}
 func (e *BoolLit) Pos() Span { return e.Span }
 
-type NoneLit struct {
+type NullLit struct {
 	Span Span
 }
 
-func (e *NoneLit) exprNode() {}
-func (e *NoneLit) Pos() Span { return e.Span }
+func (e *NullLit) exprNode() {}
+func (e *NullLit) Pos() Span { return e.Span }
+
+type DurationLit struct {
+	Span  Span
+	Text  string
+	Value time.Duration
+}
+
+func (e *DurationLit) exprNode() {}
+func (e *DurationLit) Pos() Span { return e.Span }
 
 type ListLit struct {
 	Span  Span
@@ -202,6 +214,16 @@ type UnaryExpr struct {
 
 func (e *UnaryExpr) exprNode() {}
 func (e *UnaryExpr) Pos() Span { return e.Span }
+
+// EffectExpr is a first-class prefix effect annotation: `@ro expr`, `@irreversible expr`.
+type EffectExpr struct {
+	Span   Span
+	Effect string // normalized: "@readonly", "@compensable", "@irreversible"
+	Expr   Expr
+}
+
+func (e *EffectExpr) exprNode() {}
+func (e *EffectExpr) Pos() Span { return e.Span }
 
 // LambdaExpr is an inline single-parameter pipeline lambda: `x => expr`.
 // Lambdas are inline-only (never stored as L2 handle values).

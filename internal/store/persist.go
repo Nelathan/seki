@@ -99,6 +99,7 @@ type encodedValue struct {
 	Int        int64                     `json:"int,omitempty"`
 	Float      float64                   `json:"float,omitempty"`
 	Bool       bool                      `json:"bool,omitempty"`
+	DurationNs int64                     `json:"duration_ns,omitempty"`
 	Items      []encodedValue            `json:"items,omitempty"`
 }
 
@@ -278,7 +279,7 @@ func writeSpillBlob(blobsDir, ext string, payload []byte) (string, error) {
 
 func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill string) (encodedValue, string, error) {
 	if v == nil {
-		return encodedValue{Kind: val.KindNone}, "", nil
+		return encodedValue{Kind: val.KindNull}, "", nil
 	}
 	switch x := v.(type) {
 	case *val.BlobVal:
@@ -388,6 +389,8 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 		return encodedValue{Kind: val.KindFloat, Float: x.V}, "", nil
 	case *val.BoolVal:
 		return encodedValue{Kind: val.KindBool, Bool: x.V}, "", nil
+	case *val.DurationVal:
+		return encodedValue{Kind: val.KindDuration, DurationNs: int64(x.V)}, "", nil
 	case *val.ListVal:
 		items := make([]encodedValue, len(x.Items))
 		for i, it := range x.Items {
@@ -398,8 +401,8 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 			items[i] = ev
 		}
 		return encodedValue{Kind: val.KindList, Items: items}, "", nil
-	case *val.NoneVal:
-		return encodedValue{Kind: val.KindNone}, "", nil
+	case *val.NullVal:
+		return encodedValue{Kind: val.KindNull}, "", nil
 	default:
 		return encodedValue{}, "", fmt.Errorf("unsupported value kind %s", v.Kind())
 	}
@@ -510,6 +513,8 @@ func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
 		return &val.FloatVal{V: ev.Float}, nil
 	case val.KindBool:
 		return &val.BoolVal{V: ev.Bool}, nil
+	case val.KindDuration:
+		return &val.DurationVal{V: time.Duration(ev.DurationNs)}, nil
 	case val.KindList:
 		items := make([]val.Value, len(ev.Items))
 		for i, it := range ev.Items {
@@ -520,8 +525,8 @@ func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
 			items[i] = dv
 		}
 		return &val.ListVal{Items: items}, nil
-	case val.KindNone, "":
-		return &val.NoneVal{}, nil
+	case val.KindNull, "None", "":
+		return &val.NullVal{}, nil
 	default:
 		return nil, fmt.Errorf("unknown persisted value kind %q", ev.Kind)
 	}

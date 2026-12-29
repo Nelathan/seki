@@ -28,8 +28,9 @@ const (
 	KindInt           Kind = "Int"
 	KindFloat         Kind = "Float"
 	KindBool          Kind = "Bool"
+	KindDuration      Kind = "Duration"
 	KindList          Kind = "List"
-	KindNone          Kind = "None"
+	KindNull          Kind = "Null"
 )
 
 // EffectClass is the honest side-effect classification of every callable.
@@ -414,6 +415,13 @@ func (b *BoolVal) Summary() string { return fmt.Sprintf("Bool(%t)", b.V) }
 func (b *BoolVal) Project() []byte { return []byte(strconv.FormatBool(b.V)) }
 func (*BoolVal) isValue()          {}
 
+type DurationVal struct{ V time.Duration }
+
+func (d *DurationVal) Kind() Kind      { return KindDuration }
+func (d *DurationVal) Summary() string { return fmt.Sprintf("Duration(%s)", d.V.String()) }
+func (d *DurationVal) Project() []byte { return []byte(d.V.String()) }
+func (*DurationVal) isValue()          {}
+
 type ListVal struct{ Items []Value }
 
 func (l *ListVal) Kind() Kind      { return KindList }
@@ -427,18 +435,18 @@ func (l *ListVal) Project() []byte {
 }
 func (*ListVal) isValue() {}
 
-type NoneVal struct{}
+type NullVal struct{}
 
-func (*NoneVal) Kind() Kind      { return KindNone }
-func (*NoneVal) Summary() string { return "None" }
-func (*NoneVal) Project() []byte { return []byte("None") }
-func (*NoneVal) isValue()        {}
+func (*NullVal) Kind() Kind      { return KindNull }
+func (*NullVal) Summary() string { return "null" }
+func (*NullVal) Project() []byte { return []byte("null") }
+func (*NullVal) isValue()        {}
 
 // --- Formatting helpers ---
 
 func ScalarString(v Value) string {
 	if v == nil {
-		return "None"
+		return "null"
 	}
 	switch x := v.(type) {
 	case *StringVal:
@@ -449,8 +457,10 @@ func ScalarString(v Value) string {
 		return strconv.FormatFloat(x.V, 'f', -1, 64)
 	case *BoolVal:
 		return strconv.FormatBool(x.V)
-	case *NoneVal:
-		return "None"
+	case *DurationVal:
+		return x.V.String()
+	case *NullVal:
+		return "null"
 	default:
 		return v.Summary()
 	}
@@ -522,7 +532,7 @@ func FormatComma(n int) string {
 func FromJSONValue(x any) Value {
 	switch v := x.(type) {
 	case nil:
-		return &NoneVal{}
+		return &NullVal{}
 	case bool:
 		return &BoolVal{V: v}
 	case float64:

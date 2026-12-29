@@ -16,6 +16,8 @@ const (
 	TokString
 	TokInt
 	TokFloat
+	TokDuration
+	TokAt       // @
 	TokPipe     // |
 	TokQuestion // ?
 	TokAssign   // =
@@ -172,6 +174,24 @@ func Tokenize(src string) ([]Token, error) {
 			if isFloat {
 				kind = TokFloat
 			}
+			// Positive duration literals: 500ms, 30s, 2m, 1h, 1.5s
+			if ch != '-' && i < n {
+				unitLen := 0
+				if i+1 < n && src[i] == 'm' && src[i+1] == 's' {
+					unitLen = 2
+				} else if src[i] == 's' || src[i] == 'm' || src[i] == 'h' {
+					unitLen = 1
+				}
+				if unitLen > 0 {
+					afterUnit := i + unitLen
+					if afterUnit >= n || !(src[afterUnit] == '_' || unicode.IsLetter(rune(src[afterUnit])) || unicode.IsDigit(rune(src[afterUnit]))) {
+						for u := 0; u < unitLen; u++ {
+							advance()
+						}
+						kind = TokDuration
+					}
+				}
+			}
 			tokens = append(tokens, Token{Kind: kind, Text: src[start:i], Span: sp, Offset: tokStart})
 			continue
 		}
@@ -238,6 +258,8 @@ func Tokenize(src string) ([]Token, error) {
 		switch ch {
 		case ';':
 			tokens = append(tokens, Token{Kind: TokSemi, Text: ";", Span: sp, Offset: tokStart})
+		case '@':
+			tokens = append(tokens, Token{Kind: TokAt, Text: "@", Span: sp, Offset: tokStart})
 		case '|':
 			tokens = append(tokens, Token{Kind: TokPipe, Text: "|", Span: sp, Offset: tokStart})
 		case '?':

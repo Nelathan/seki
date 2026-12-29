@@ -24,18 +24,23 @@ func (d *Diagnostic) Error() string {
 }
 
 var builtinFuncs = map[string]val.Kind{
-	"local":    val.KindTarget,
 	"ssh":      val.KindTarget,
-	"emit":     val.KindNone,
-	"peek":     val.KindNone,
-	"fail":     val.KindNone,
+	"fail":     val.KindNull,
 	"compact":  val.KindRecord,
-	"preview":  val.KindString,
-	"handles":  val.KindTable,
-	"effects":  val.KindTable,
 	"wait_all": val.KindTable,
 	"wait_any": val.KindRecord,
 	"merge":    val.KindLines,
+}
+
+var reservedRoots = map[string]bool{
+	"local": true,
+	"l2":    true,
+	"l3":    true,
+}
+
+var l2Methods = map[string]val.Kind{
+	"handles": val.KindTable,
+	"effects": val.KindTable,
 }
 
 var targetMethods = map[string]val.Kind{
@@ -84,6 +89,8 @@ var validPipeVerbs = map[string]bool{
 	"lines":   true,
 	"unique":  true,
 	"reverse": true,
+	"emit":    true,
+	"peek":    true,
 }
 
 var targetMethodHints = map[string]string{
@@ -110,13 +117,17 @@ var pipeVerbHints = map[string]string{
 }
 
 var builtinHints = map[string]string{
-	"print": "emit",
-	"show":  "emit",
-	"bash":  "local().exec(...)",
-	"sh":    "local().exec(...)",
-	"cmd":   "local().exec(...)",
-	"race":  "wait_any",
-	"join":  "wait_all",
+	"print":   "expr | emit",
+	"show":    "expr | emit",
+	"emit":    "expr | emit",
+	"peek":    "expr | peek 5",
+	"handles": "l2.handles()",
+	"effects": "l2.effects()",
+	"bash":    "local.exec(...)",
+	"sh":      "local.exec(...)",
+	"cmd":     "local.exec(...)",
+	"race":    "wait_any",
+	"join":    "wait_all",
 }
 
 // Check runs sub-second static validation over a parsed cell against the
@@ -149,7 +160,7 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 					Message: fmt.Sprintf("recipe %q is immutable and already defined; choose a new name (e.g. %s_2)", s.Name, s.Name),
 				}
 			}
-			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || s.Name == "l3" {
+			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || reservedRoots[s.Name] {
 				return &Diagnostic{
 					Step:    step,
 					Span:    s.Span,
@@ -178,11 +189,18 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 							Message: fmt.Sprintf("local %q in fn %s is immutable and already bound; bind a new name", b.Name, s.Name),
 						}
 					}
-					if _, isBuiltin := builtinFuncs[b.Name]; isBuiltin || b.Name == "l3" {
+					if _, isBuiltin := builtinFuncs[b.Name]; isBuiltin || reservedRoots[b.Name] {
 						return &Diagnostic{
 							Step:    step,
 							Span:    b.Span,
 							Message: fmt.Sprintf("cannot bind reserved name %q inside fn %s", b.Name, s.Name),
+						}
+					}
+					if endsWithEmit(b.Expr) {
+						return &Diagnostic{
+							Step:    step,
+							Span:    b.Span,
+							Message: "| emit projects to L1 and returns null; to bind while previewing, use `| peek`",
 						}
 					}
 					k, err := checkExpr(step, b.Expr, fnScope, recipes, false)
@@ -212,11 +230,18 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 					Message: fmt.Sprintf("name %q is already defined as a recipe; choose a different handle name", s.Name),
 				}
 			}
-			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || s.Name == "l3" {
+			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || reservedRoots[s.Name] {
 				return &Diagnostic{
 					Step:    step,
 					Span:    s.Span,
 					Message: fmt.Sprintf("cannot bind reserved name %q; choose a different handle name", s.Name),
+				}
+			}
+			if endsWithEmit(s.Expr) {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: "| emit projects to L1 and returns null; to bind while previewing, use `| peek`",
 				}
 			}
 			kind, err := checkExpr(step, s.Expr, scope, recipes, false)
@@ -243,8 +268,10 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 		return val.KindFloat, nil
 	case *lang.BoolLit:
 		return val.KindBool, nil
-	case *lang.NoneLit:
-		return val.KindNone, nil
+	case *lang.NullLit:
+		return val.KindNull, nil
+	case *lang.DurationLit:
+		return val.KindDuration, nil
 	case *lang.ListLit:
 		for _, it := range e.Items {
 			if _, err := checkExpr(step, it, scope, recipes, false); err != nil {
@@ -260,8 +287,18 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 		}
 		return val.KindRecord, nil
 	case *lang.IdentExpr:
-		if e.Name == "l3" {
+		if e.Name == "local" {
+			return val.KindTarget, nil
+		}
+		if e.Name == "l2" || e.Name == "l3" {
 			return "", nil // namespace
+		}
+		if e.Name == "None" {
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: "use `null` instead of `None`",
+			}
 		}
 		if m, ok := scope[e.Name]; ok {
 			return m.Kind, nil
@@ -283,12 +320,22 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 		return "", &Diagnostic{
 			Step:    step,
 			Span:    e.Span,
-			Message: fmt.Sprintf("unbound handle %q; check spelling or run `handles()` to list bound L2 handles", e.Name),
+			Message: fmt.Sprintf("unbound handle %q; check spelling or run `l2.handles() | emit` to list bound L2 handles", e.Name),
 		}
 	case *lang.FieldExpr:
 		objKind, err := checkExpr(step, e.Object, scope, recipes, inWherePredicate)
 		if err != nil {
 			return "", err
+		}
+		if id, ok := e.Object.(*lang.IdentExpr); ok && id.Name == "l2" {
+			if ret, ok := l2Methods[e.Field]; ok {
+				return ret, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown l2 method %q; valid l2 methods: handles, effects", e.Field),
+			}
 		}
 		if id, ok := e.Object.(*lang.IdentExpr); ok && id.Name == "l3" {
 			if ret, ok := l3Methods[e.Field]; ok {
@@ -401,6 +448,21 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			return val.KindBool, nil
 		}
 		return ok, nil
+	case *lang.EffectExpr:
+		if e.Effect == "@readonly" {
+			if bad := findMutatingMethod(e.Expr); bad != "" {
+				hint := ""
+				if bad == "write" || bad == "edit" {
+					hint = " (use dry_run=true for a read-only preview)"
+				}
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    e.Span,
+					Message: fmt.Sprintf("cannot annotate mutating method %q with @ro%s", bad, hint),
+				}
+			}
+		}
+		return checkExpr(step, e.Expr, scope, recipes, inWherePredicate)
 	case *lang.LambdaExpr:
 		return "", &Diagnostic{
 			Step:    step,
@@ -462,6 +524,13 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 		}
 		retKind, ok := builtinFuncs[callee.Name]
 		if !ok {
+			if callee.Name == "local" {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: "local is already a pre-bound Target; use local.exec(...), local.read(...), or local.cd(\"/path\") directly",
+				}
+			}
 			if _, bound := scope[callee.Name]; bound {
 				return "", &Diagnostic{
 					Step:    step,
@@ -471,7 +540,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 			}
 			hint := ""
 			if sug, ok := builtinHints[callee.Name]; ok {
-				hint = fmt.Sprintf(" (did you mean %s?)", sug)
+				hint = fmt.Sprintf(" (use %s)", sug)
 			}
 			return "", &Diagnostic{
 				Step:    step,
@@ -489,67 +558,8 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 			}
 			for _, a := range call.Args {
 				if a.Name == "timeout" {
-					if s, ok := a.Value.(*lang.StringLit); ok {
-						if _, err := time.ParseDuration(s.Value); err != nil {
-							return "", &Diagnostic{
-								Step:    step,
-								Span:    a.Span,
-								Message: fmt.Sprintf("invalid timeout=%q; use a Go duration like \"60s\" or \"500ms\"", s.Value),
-							}
-						}
-					}
-				}
-			}
-		}
-		if callee.Name == "peek" {
-			if len(call.Args) == 0 {
-				return "", &Diagnostic{
-					Step:    step,
-					Span:    call.Span,
-					Message: "peek() requires an expression: peek(expr, n=5)",
-				}
-			}
-			// peek returns the underlying expression's full type so `x = peek(host.exec(...), 5)`
-			// binds the full Lines/Table/Record handle in L2 while projecting a preview to L1.
-			innerKind, err := checkExpr(step, call.Args[0].Value, scope, recipes, false)
-			if err != nil {
-				return "", err
-			}
-			return innerKind, nil
-		}
-		if callee.Name == "emit" {
-			if len(call.Args) == 0 {
-				return "", &Diagnostic{
-					Step:    step,
-					Span:    call.Span,
-					Message: "emit() requires an expression: emit(expr, max_bytes=4096)",
-				}
-			}
-			maxBytes := DefaultEmitMaxBytes
-			for _, a := range call.Args {
-				if a.Name == "max_bytes" {
-					if lit, ok := a.Value.(*lang.IntLit); ok {
-						if lit.Value <= 0 || lit.Value > HardEmitMaxBytes {
-							return "", &Diagnostic{
-								Step:    step,
-								Span:    a.Span,
-								Message: fmt.Sprintf("emit max_bytes=%d out of range (1..%d); slice with `| tail N` or `| head N`", lit.Value, HardEmitMaxBytes),
-							}
-						}
-						maxBytes = int(lit.Value)
-					}
-				}
-			}
-			// Static cap check when emitting an already-bound L2 handle directly.
-			if id, ok := call.Args[0].Value.(*lang.IdentExpr); ok {
-				if meta, exists := scope[id.Name]; exists && meta.ByteSize > maxBytes {
-					return "", &Diagnostic{
-						Step: step,
-						Span: call.Span,
-						Message: fmt.Sprintf(
-							"emit(%s) is %s (exceeds max_bytes=%s); slice with `%s | tail 20` or `%s | head 20`",
-							id.Name, val.FormatBytes(meta.ByteSize), val.FormatBytes(maxBytes), id.Name, id.Name,
-						),
+					if err := checkDurationArg(step, a); err != nil {
+						return "", err
 					}
 				}
 			}
@@ -573,26 +583,14 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 						}
 					}
 				case "effect":
-					if s, ok := a.Value.(*lang.StringLit); ok {
-						switch s.Value {
-						case "@readonly", "readonly", "@compensable", "compensable", "@irreversible", "irreversible":
-						default:
-							return "", &Diagnostic{
-								Step:    step,
-								Span:    a.Span,
-								Message: fmt.Sprintf("invalid effect=%q; use \"@readonly\", \"@compensable\", or \"@irreversible\"", s.Value),
-							}
-						}
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    a.Span,
+						Message: "use prefix annotation instead of effect=: `@ro local.exec(...)` or `@irreversible local.exec(...)`",
 					}
 				case "timeout":
-					if s, ok := a.Value.(*lang.StringLit); ok {
-						if _, err := time.ParseDuration(s.Value); err != nil {
-							return "", &Diagnostic{
-								Step:    step,
-								Span:    a.Span,
-								Message: fmt.Sprintf("invalid timeout=%q; use a Go duration like \"30s\" or \"500ms\"", s.Value),
-							}
-						}
+					if err := checkDurationArg(step, a); err != nil {
+						return "", err
 					}
 				case "allow_fail":
 					if _, ok := a.Value.(*lang.BoolLit); !ok {
@@ -601,6 +599,15 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 							Span:    a.Span,
 							Message: "allow_fail must be Bool (true or false)",
 						}
+					}
+				}
+			}
+		}
+		if callee.Field == "wait" || callee.Field == "wait_for" {
+			for _, a := range call.Args {
+				if a.Name == "timeout" || (callee.Field == "wait" && a.Name == "") {
+					if err := checkDurationArg(step, a); err != nil {
+						return "", err
 					}
 				}
 			}
@@ -616,7 +623,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 	if err != nil {
 		return "", err
 	}
-	for _, st := range pipe.Stages {
+	for stIdx, st := range pipe.Stages {
 		if !validPipeVerbs[st.Verb] {
 			hint := ""
 			if sug, ok := pipeVerbHints[st.Verb]; ok {
@@ -746,11 +753,120 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 			curKind = val.KindTable
 		case "lines":
 			curKind = val.KindLines
+		case "emit":
+			if len(st.Args) > 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "emit takes at most 1 integer cap, e.g. `| emit` or `| emit 8192`",
+				}
+			}
+			maxBytes := DefaultEmitMaxBytes
+			for _, a := range st.Args {
+				if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
+					return "", err
+				}
+				if a.Name == "" || a.Name == "max_bytes" {
+					if lit, ok := a.Value.(*lang.IntLit); ok {
+						if lit.Value <= 0 || lit.Value > HardEmitMaxBytes {
+							return "", &Diagnostic{
+								Step:    step,
+								Span:    a.Span,
+								Message: fmt.Sprintf("emit max_bytes=%d out of range (1..%d); slice with `| tail N` or `| head N`", lit.Value, HardEmitMaxBytes),
+							}
+						}
+						maxBytes = int(lit.Value)
+					}
+				}
+			}
+			// Static cap check when emitting an already-bound L2 handle directly (`h | emit`).
+			if stIdx == 0 {
+				if id, ok := pipe.Input.(*lang.IdentExpr); ok {
+					if meta, exists := scope[id.Name]; exists && meta.ByteSize > maxBytes {
+						return "", &Diagnostic{
+							Step: step,
+							Span: st.Span,
+							Message: fmt.Sprintf(
+								"%s | emit is %s (exceeds max_bytes=%s); slice with `%s | tail 20 | emit` or `%s | head 20 | emit`",
+								id.Name, val.FormatBytes(meta.ByteSize), val.FormatBytes(maxBytes), id.Name, id.Name,
+							),
+						}
+					}
+				}
+			}
+			curKind = val.KindNull
+		case "peek":
+			if len(st.Args) > 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "peek takes at most 1 integer argument, e.g. `| peek` or `| peek 5`",
+				}
+			}
+			for _, a := range st.Args {
+				if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
+					return "", err
+				}
+				if a.Name == "" || a.Name == "n" {
+					if lit, ok := a.Value.(*lang.IntLit); ok && lit.Value <= 0 {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    a.Span,
+							Message: "peek n must be a positive integer",
+						}
+					}
+				}
+			}
+			// Preserve curKind through | peek
 		case "sort", "unique", "reverse":
 			// Preserve curKind
 		}
 	}
 	return curKind, nil
+}
+
+func checkDurationArg(step int, a lang.Arg) error {
+	switch lit := a.Value.(type) {
+	case *lang.DurationLit:
+		if lit.Value < 0 {
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: fmt.Sprintf("duration %s must be non-negative", lit.Text),
+			}
+		}
+	case *lang.StringLit:
+		if _, err := time.ParseDuration(lit.Value); err != nil {
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: fmt.Sprintf("invalid duration %q; use a duration literal like 30s or 500ms", lit.Value),
+			}
+		}
+	}
+	return nil
+}
+
+func endsWithEmit(expr lang.Expr) bool {
+	p, ok := expr.(*lang.PipeExpr)
+	return ok && len(p.Stages) > 0 && p.Stages[len(p.Stages)-1].Verb == "emit"
+}
+
+func findMutatingMethod(expr lang.Expr) string {
+	switch e := expr.(type) {
+	case *lang.CallExpr:
+		if fe, ok := e.Callee.(*lang.FieldExpr); ok {
+			if fe.Field == "write" || fe.Field == "edit" || fe.Field == "kill" {
+				return fe.Field
+			}
+		}
+	case *lang.FallbackExpr:
+		if m := findMutatingMethod(e.Left); m != "" {
+			return m
+		}
+		return findMutatingMethod(e.Right)
+	}
+	return ""
 }
 
 func elemKindFor(collectionKind val.Kind) val.Kind {
@@ -774,5 +890,5 @@ func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind
 }
 
 func validVerbList() string {
-	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse"}, ", ")
+	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse", "emit", "peek"}, ", ")
 }

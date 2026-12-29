@@ -24,49 +24,48 @@ func TestPipelinesEmitAndImmutability(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
-logs = host.exec("printf 'info ok\nerr OOM 1\ninfo ok\nerr OOM 2\nerr OOM 3\n'")
+logs = local.exec("printf 'info ok\nerr OOM 1\ninfo ok\nerr OOM 2\nerr OOM 3\n'")
 ooms = logs | where line contains "OOM" | tail 2
 n = ooms | count
-emit(ooms)
+ooms | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
 	}
-	if len(res.Receipts) != 4 {
-		t.Fatalf("expected 4 receipts, got %d: %v", len(res.Receipts), res.Receipts)
+	if len(res.Receipts) != 3 {
+		t.Fatalf("expected 3 receipts, got %d: %v", len(res.Receipts), res.Receipts)
 	}
-	if !strings.Contains(res.Receipts[1], "logs: Lines(5 lines,") || !strings.Contains(res.Receipts[1], "@compensable") {
-		t.Fatalf("unexpected logs receipt (expected @compensable default): %s", res.Receipts[1])
+	if !strings.Contains(res.Receipts[0], "logs: Lines(5 lines,") || !strings.Contains(res.Receipts[0], "@compensable") {
+		t.Fatalf("unexpected logs receipt (expected @compensable default): %s", res.Receipts[0])
 	}
-	// Verify explicit effect="@readonly" opt-out works and stays out of effect_log.
+	// Verify explicit @ro prefix opt-out works and stays out of effect_log.
 	beforeEff := len(ev.Store.ListEffects())
-	resRO := ev.EvalCell(ctx, `ro = host.exec("echo hi", effect="@readonly")`)
+	resRO := ev.EvalCell(ctx, `ro = @ro local.exec("echo hi")`)
 	if resRO.Failure != nil || !strings.Contains(resRO.Receipts[0], "@readonly") {
 		t.Fatalf("expected @readonly opt-out, got: %+v %+v", resRO.Receipts, resRO.Failure)
 	}
 	if len(ev.Store.ListEffects()) != beforeEff {
-		t.Fatalf("explicit @readonly exec should not append to effect_log")
+		t.Fatalf("explicit @ro exec should not append to effect_log")
 	}
-	if !strings.Contains(res.Receipts[3], "n: Int(2)") {
-		t.Fatalf("unexpected count receipt: %s", res.Receipts[3])
+	if !strings.Contains(res.Receipts[2], "n: Int(2)") {
+		t.Fatalf("unexpected count receipt: %s", res.Receipts[2])
 	}
 	if len(res.Emits) != 1 || res.Emits[0].Text != "err OOM 2\nerr OOM 3" || res.Emits[0].Label != "ooms" {
 		t.Fatalf("unexpected emit: %+v", res.Emits)
 	}
 
 	// Rebinding an immutable handle must fail preflight before execution.
-	res2 := ev.EvalCell(ctx, `logs = host.exec("echo nope")`)
+	res2 := ev.EvalCell(ctx, `logs = local.exec("echo nope")`)
 	if res2.Failure == nil || !strings.Contains(res2.Failure.Error, "immutable") {
 		t.Fatalf("expected immutability preflight error, got: %+v", res2.Failure)
 	}
 
-	// Oversized emit on an already-bound handle must fail AT PREFLIGHT before
+	// Oversized | emit on an already-bound handle must fail AT PREFLIGHT before
 	// running any earlier mutating statement in the same cell.
 	noWritePath := filepath.Join(t.TempDir(), "should-not-exist.txt")
 	res3 := ev.EvalCell(ctx, `
-w = host.write("`+noWritePath+`", "must not run")
-emit(logs, max_bytes=10)
+w = local.write("`+noWritePath+`", "must not run")
+logs | emit 10
 `)
 	if res3.Failure == nil || !strings.Contains(res3.Failure.Error, "preflight") || !strings.Contains(res3.Failure.Error, "exceeds max_bytes") {
 		t.Fatalf("expected preflight emit cap error, got: %+v", res3.Failure)
@@ -85,9 +84,8 @@ func TestFailableFallback(t *testing.T) {
 	}
 
 	cell := `
-host = local()
-cfg = host.read("/definitely/missing/seki.toml") ? host.read("` + tmp + `") ? fail("no config")
-emit(cfg)
+cfg = local.read("/definitely/missing/seki.toml") ? local.read("` + tmp + `") ? fail("no config")
+cfg | emit
 `
 	res := ev.EvalCell(ctx, cell)
 	if res.Failure != nil {
@@ -104,17 +102,16 @@ func TestRollForwardSalvageAndEffectLog(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "note.txt")
 
 	cell := `
-host = local()
-ls_out = host.ls("` + filepath.Dir(outPath) + `")
-w = host.write("` + outPath + `", "hello seki")
-boom = host.read("/no/such/file/after/write")
+ls_out = local.ls("` + filepath.Dir(outPath) + `")
+w = local.write("` + outPath + `", "hello seki")
+boom = local.read("/no/such/file/after/write")
 `
 	res := ev.EvalCell(ctx, cell)
 	if res.Failure == nil {
-		t.Fatalf("expected failure at step 4")
+		t.Fatalf("expected failure at step 3")
 	}
-	if res.Failure.Step != 4 {
-		t.Fatalf("expected step 4, got %d", res.Failure.Step)
+	if res.Failure.Step != 3 {
+		t.Fatalf("expected step 3, got %d", res.Failure.Step)
 	}
 	if _, ok := res.Failure.SalvagedHandles["ls_out"]; !ok {
 		t.Fatalf("expected ls_out in salvaged_handles: %+v", res.Failure.SalvagedHandles)
@@ -125,8 +122,8 @@ boom = host.read("/no/such/file/after/write")
 
 	// Roll forward in next cell using salvaged handles without re-fetching.
 	res2 := ev.EvalCell(ctx, `
-check = host.read("`+outPath+`")
-emit(check)
+check = local.read("`+outPath+`")
+check | emit
 `)
 	if res2.Failure != nil {
 		t.Fatalf("roll-forward cell failed: %s", res2.Failure.Format())
@@ -141,10 +138,9 @@ func TestDetachedRunningHandleAndKill(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
-job = host.run("echo started; sleep 10", timeout="150ms", on_timeout="detach")
+job = local.run("echo started; sleep 10", timeout=150ms, on_timeout="detach")
 st = job.status()
-emit(st)
+st | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
@@ -156,7 +152,7 @@ emit(st)
 	res2 := ev.EvalCell(ctx, `
 k = job.kill()
 st2 = job.status()
-emit(st2)
+st2 | emit
 `)
 	if res2.Failure != nil {
 		t.Fatalf("kill cell failed: %s", res2.Failure.Format())
@@ -170,12 +166,11 @@ func TestL3SearchZoomAndCompact(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `host = local()`)
-	ev.EvalCell(ctx, `a = host.exec("echo alpha")`)
+	ev.EvalCell(ctx, `a = @ro local.exec("echo alpha")`)
 	res := ev.EvalCell(ctx, `
-c = compact(1, 2, "initialized local target and ran alpha")
+c = compact(1, 1, "ran alpha")
 hits = l3.search("alpha")
-emit(hits | count)
+hits | count | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
@@ -198,10 +193,9 @@ func TestTargetGlob(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(sub, "ignore.txt"), []byte("nope\n"), 0o644)
 
 	res := ev.EvalCell(ctx, `
-host = local()
-files = host.glob("`+filepath.ToSlash(dir)+`/**/*.go")
+files = local.glob("`+filepath.ToSlash(dir)+`/**/*.go")
 top = files | sort size desc | select path, size | head 2
-emit(top)
+top | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("glob failed: %s", res.Failure.Format())
@@ -216,8 +210,7 @@ func TestNonZeroExitSalvagesOutputAndTail(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
-out = host.exec("echo line1; echo fatal boom >&2; exit 3")
+out = local.exec("echo line1; echo fatal boom >&2; exit 3")
 `)
 	if res.Failure == nil {
 		t.Fatalf("expected failure on exit 3")
@@ -229,7 +222,7 @@ out = host.exec("echo line1; echo fatal boom >&2; exit 3")
 		t.Fatalf("expected `out` to be salvaged in L2, got: %+v", res.Failure.SalvagedHandles)
 	}
 	// Roll forward and emit salvaged `out` directly without re-running.
-	res2 := ev.EvalCell(ctx, `emit(out)`)
+	res2 := ev.EvalCell(ctx, `out | emit`)
 	if res2.Failure != nil || len(res2.Emits) != 1 || !strings.Contains(res2.Emits[0].Text, "fatal boom") {
 		t.Fatalf("could not emit salvaged non-zero output: %+v %+v", res2.Emits, res2.Failure)
 	}
@@ -240,15 +233,14 @@ func TestSlicingLineNumbersNotOpsAndPreflightKwargs(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
-txt = host.exec("printf 'alpha\nbeta\ngamma\ndelta\nepsilon\n'", effect="@readonly")
+txt = @ro local.exec("printf 'alpha\nbeta\ngamma\ndelta\nepsilon\n'")
 s1 = txt[1:3]
 s2 = txt | grep "gamma" numbered=true
 s3 = txt | where line not contains "a"
-emit(s1)
-emit(s2)
-emit(s3)
-emit(txt | head 2 | tail 1)
+s1 | emit
+s2 | emit
+s3 | emit
+txt | head 2 | tail 1 | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
@@ -269,12 +261,38 @@ emit(txt | head 2 | tail 1)
 		t.Fatalf("expected full pipe label with args, got: %q", res.Emits[3].Label)
 	}
 
-	// Invalid effect= must fail AT PREFLIGHT before running earlier statements.
+	// Legacy effect= kwarg must fail AT PREFLIGHT with prefix annotation guidance.
 	resBad := ev.EvalCell(ctx, `
-x = host.exec("echo nope", effect="@bogus")
+x = local.exec("echo nope", effect="@readonly")
 `)
-	if resBad.Failure == nil || !strings.Contains(resBad.Failure.Error, "preflight") || !strings.Contains(resBad.Failure.Error, "invalid effect") {
-		t.Fatalf("expected preflight error for invalid effect, got: %+v", resBad.Failure)
+	if resBad.Failure == nil || !strings.Contains(resBad.Failure.Error, "preflight") || !strings.Contains(resBad.Failure.Error, "@ro") {
+		t.Fatalf("expected preflight prefix hint for effect=, got: %+v", resBad.Failure)
+	}
+
+	// Annotating a mutating method with @ro must fail AT PREFLIGHT.
+	resDishonest := ev.EvalCell(ctx, `w = @ro local.write("/tmp/never.txt", "no")`)
+	if resDishonest.Failure == nil || !strings.Contains(resDishonest.Failure.Error, "cannot annotate mutating method") {
+		t.Fatalf("expected preflight rejection for @ro write, got: %+v", resDishonest.Failure)
+	}
+
+	// Assigning a pipeline ending in | emit must fail AT PREFLIGHT with | peek hint.
+	resEmitAssign := ev.EvalCell(ctx, `bad_bind = txt | emit`)
+	if resEmitAssign.Failure == nil || !strings.Contains(resEmitAssign.Failure.Error, "| peek") {
+		t.Fatalf("expected preflight rejection for assigning | emit, got: %+v", resEmitAssign.Failure)
+	}
+
+	// Pythonisms (None, local(), emit(...), handles()) return crisp single-fix hints.
+	if r := ev.EvalCell(ctx, `v = None`); r.Failure == nil || !strings.Contains(r.Failure.Error, "null") {
+		t.Fatalf("expected null hint for None, got: %+v", r.Failure)
+	}
+	if r := ev.EvalCell(ctx, `h = local()`); r.Failure == nil || !strings.Contains(r.Failure.Error, "pre-bound Target") {
+		t.Fatalf("expected pre-bound Target hint for local(), got: %+v", r.Failure)
+	}
+	if r := ev.EvalCell(ctx, `emit(txt)`); r.Failure == nil || !strings.Contains(r.Failure.Error, "| emit") {
+		t.Fatalf("expected pipe hint for emit(...), got: %+v", r.Failure)
+	}
+	if r := ev.EvalCell(ctx, `handles()`); r.Failure == nil || !strings.Contains(r.Failure.Error, "l2.handles()") {
+		t.Fatalf("expected l2.handles() hint, got: %+v", r.Failure)
 	}
 }
 
@@ -291,20 +309,19 @@ func TestNegativeIndicesMultilineStringsAndTargetCd(t *testing.T) {
 	}
 
 	res := ev.EvalCellWithCwd(ctx, `
-root = local()
-sub = root.cd("nested")
+sub = local.cd("nested")
 f = sub.read("hello.txt")
-emit(f[-1])
-emit(f[-2:])
+f[-1] | emit
+f[-2:] | emit
 tri = """
 line "a"
 line 'b'
 """
 raw = r"""C:\path\n\t"""
 bt = `+"`backtick\nraw\\n`"+`
-emit(tri)
-emit(raw)
-emit(bt)
+tri | emit
+raw | emit
+bt | emit
 `, dir)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
@@ -341,8 +358,7 @@ func TestTargetEditSingleMultiHunkDryRunAndErrors(t *testing.T) {
 
 	// 1. Ambiguous target fails with line numbers and touches zero bytes.
 	resAmb := ev.EvalCellWithCwd(ctx, `
-host = local()
-e_bad = host.edit("app.go", "return 1", "return 2")
+e_bad = local.edit("app.go", "return 1", "return 2")
 `, dir)
 	if resAmb.Failure == nil || !strings.Contains(resAmb.Failure.Error, "lines 3, 4") {
 		t.Fatalf("expected ambiguity error with lines 3, 4, got: %+v", resAmb.Failure)
@@ -351,8 +367,8 @@ e_bad = host.edit("app.go", "return 1", "return 2")
 	// 2. dry_run=true returns diff without modifying file or logging effect.
 	effBefore := len(ev.Store.ListEffects())
 	resDry := ev.EvalCellWithCwd(ctx, `
-d = host.edit("app.go", "func a() int { return 1 }", "func a() int { return 10 }", dry_run=true)
-emit(d)
+d = local.edit("app.go", "func a() int { return 1 }", "func a() int { return 10 }", dry_run=true)
+d | emit
 `, dir)
 	if resDry.Failure != nil || len(resDry.Emits) != 1 || !strings.Contains(resDry.Emits[0].Text, "+func a() int { return 10 }") {
 		t.Fatalf("dry_run edit failed: %+v %+v", resDry.Emits, resDry.Failure)
@@ -367,7 +383,7 @@ emit(d)
 
 	// 3. Atomic multi-hunk failure: hunk 2 missing must leave file untouched.
 	resAtomFail := ev.EvalCellWithCwd(ctx, `
-e_fail = host.edit("app.go", [
+e_fail = local.edit("app.go", [
   { old: "func a() int { return 1 }", new: "func a() int { return 99 }" },
   { old: "does not exist", new: "nope" }
 ])
@@ -382,11 +398,11 @@ e_fail = host.edit("app.go", [
 
 	// 4. Atomic multi-hunk success (hunk 1 expands by 1 line; hunk 2 header must keep original -4 line).
 	resOk := ev.EvalCellWithCwd(ctx, `
-e_ok = host.edit("app.go", [
+e_ok = local.edit("app.go", [
   { old: "func a() int { return 1 }", new: "// updated\nfunc a() int { return 10 }" },
   { old: "func b() int { return 1 }", new: "func b() int { return 20 }" }
 ])
-emit(e_ok)
+e_ok | emit
 `, dir)
 	if resOk.Failure != nil {
 		t.Fatalf("multi-hunk edit failed: %s", resOk.Failure.Format())
@@ -410,13 +426,12 @@ func TestTargetGrepAllowFailPipeContextJsonlWaitForAndHints(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "b.txt"), []byte("NEEDLE ignored by glob\n"), 0o644)
 
 	res := ev.EvalCellWithCwd(ctx, `
-host = local()
-hits = host.grep("NEEDLE", glob="*.go")
-zero = host.grep("NO_SUCH_TOKEN")
-fail_ok = host.exec("echo failed_test; exit 2", effect="@readonly", allow_fail=true)
-emit(hits)
-emit(zero | count)
-emit(fail_ok)
+hits = local.grep("NEEDLE", glob="*.go")
+zero = local.grep("NO_SUCH_TOKEN")
+fail_ok = @ro local.exec("echo failed_test; exit 2", allow_fail=true)
+hits | emit
+zero | count | emit
+fail_ok | emit
 `, dir)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
@@ -430,23 +445,23 @@ emit(fail_ok)
 	if res.Emits[1].Text != "0" {
 		t.Fatalf("expected 0-match grep count 0, got %q", res.Emits[1].Text)
 	}
-	if res.Emits[2].Text != "failed_test" || !strings.Contains(res.Receipts[3], "exit=2") {
-		t.Fatalf("unexpected allow_fail output/receipt: emit=%q receipt=%q", res.Emits[2].Text, res.Receipts[3])
+	if res.Emits[2].Text != "failed_test" || !strings.Contains(res.Receipts[2], "exit=2") {
+		t.Fatalf("unexpected allow_fail output/receipt: emit=%q receipt=%q", res.Emits[2].Text, res.Receipts[2])
 	}
 
 	// Pipe grep context + jsonl + job.wait_for
 	res2 := ev.EvalCellWithCwd(ctx, `
-log = host.exec("printf 'a\nERR1\nb\nc\nd\nERR2\ne\n'", effect="@readonly")
+log = @ro local.exec("printf 'a\nERR1\nb\nc\nd\nERR2\ne\n'")
 ctx_hits = log | grep "ERR" context=1 numbered=true
-emit(ctx_hits)
+ctx_hits | emit
 
-jl = host.exec("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'", effect="@readonly")
+jl = @ro local.exec("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'")
 tbl = jl | jsonl | where n > 2 | select name
-emit(tbl)
+tbl | emit
 
-job = host.run("echo boot; sleep 0.05; echo SERVER_READY port=8080; sleep 2", effect="@readonly")
-w = job.wait_for("SERVER_READY", timeout="3s")
-emit(w)
+job = @ro local.run("echo boot; sleep 0.05; echo SERVER_READY port=8080; sleep 2")
+w = job.wait_for("SERVER_READY", timeout=3s)
+w | emit
 k = job.kill()
 `, dir)
 	if res2.Failure != nil {
@@ -463,7 +478,7 @@ k = job.kill()
 	}
 
 	// Preflight "did you mean" diagnostics.
-	h1 := ev.EvalCell(ctx, `x = host.search("foo")`)
+	h1 := ev.EvalCell(ctx, `x = local.search("foo")`)
 	if h1.Failure == nil || !strings.Contains(h1.Failure.Error, `did you mean "grep"`) {
 		t.Fatalf("expected did-you-mean grep hint, got: %+v", h1.Failure)
 	}
@@ -472,8 +487,8 @@ k = job.kill()
 		t.Fatalf("expected did-you-mean where hint, got: %+v", h2.Failure)
 	}
 	h3 := ev.EvalCell(ctx, `print(log)`)
-	if h3.Failure == nil || !strings.Contains(h3.Failure.Error, `did you mean emit`) {
-		t.Fatalf("expected did-you-mean emit hint, got: %+v", h3.Failure)
+	if h3.Failure == nil || !strings.Contains(h3.Failure.Error, `expr | emit`) {
+		t.Fatalf("expected pipe emit hint for print, got: %+v", h3.Failure)
 	}
 }
 
@@ -486,15 +501,14 @@ func TestTier1PipelineLambdasAndOperators(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "skip.log"), []byte("ignore\n"), 0o644)
 
 	res := ev.EvalCellWithCwd(ctx, `
-host = local()
-files = host.ls(".")
+files = local.ls(".")
 txts = files | where r => r.type == "file" && r.name matches "\\.txt$"
 short_txts = files | where type == "file" && name not contains "skip"
-counts = txts | map f => { name: f.name, lines: (host.read(f.name) | count), doubled: f.size * 2 - 1 } | sort lines desc
+counts = txts | map f => { name: f.name, lines: (local.read(f.name) | count), doubled: f.size * 2 - 1 } | sort lines desc
 names = counts | map r => "file:" + r.name | lines
-emit(counts)
-emit(names)
-emit(short_txts | count)
+counts | emit
+names | emit
+short_txts | count | emit
 `, dir)
 	if res.Failure != nil {
 		t.Fatalf("Tier 1 lambda cell failed: %s", res.Failure.Format())
@@ -521,7 +535,7 @@ emit(short_txts | count)
 	// Effectful | each propagates committed effects to FailureReceipt when an iteration fails.
 	effFail := ev.EvalCellWithCwd(ctx, `
 targets = ["ok.txt", "boom"]
-run_all = targets | each name => (name == "ok.txt" && host.write(name, "hi") != None || fail("stopped at " + name))
+run_all = targets | each name => (name == "ok.txt" && local.write(name, "hi") != null || fail("stopped at " + name))
 `, dir)
 	if effFail.Failure == nil || !strings.Contains(effFail.Failure.Error, "stopped at boom") {
 		t.Fatalf("expected each failure at boom, got: %+v", effFail.Failure)
@@ -535,8 +549,8 @@ run_all = targets | each name => (name == "ok.txt" && host.write(name, "hi") != 
 nums = [5, 1, 4, 2, 3]
 evens = nums | where x => x == 2 || x == 4 | sort
 sliced = nums | slice 1 -1
-emit(evens)
-emit(sliced)
+evens | emit
+sliced | emit
 `)
 	if resList.Failure != nil {
 		t.Fatalf("list lambda/slice failed: %s", resList.Failure.Format())
@@ -555,7 +569,6 @@ func TestTier2NamedRecipes(t *testing.T) {
 
 	// Turn 1: define immutable recipe.
 	r1 := ev.EvalCellWithCwd(ctx, `
-host = local()
 fn file_stat(t, name) {
   lines = t.read(name)
   { file: name, n: (lines | count) }
@@ -564,7 +577,7 @@ fn file_stat(t, name) {
 	if r1.Failure != nil {
 		t.Fatalf("defining fn failed: %s", r1.Failure.Format())
 	}
-	if len(r1.Receipts) != 2 || !strings.Contains(r1.Receipts[1], "file_stat: fn(t, name)") {
+	if len(r1.Receipts) != 1 || !strings.Contains(r1.Receipts[0], "file_stat: fn(t, name)") {
 		t.Fatalf("unexpected fn receipt: %v", r1.Receipts)
 	}
 	rec, ok := ev.Store.GetRecipe("file_stat")
@@ -572,14 +585,14 @@ fn file_stat(t, name) {
 		t.Fatalf("expected verbatim Source stored on RecipeEntry, got: %+v", rec)
 	}
 
-	// Turn 2: call recipe directly and inside | map, and verify handles() lists it.
+	// Turn 2: call recipe directly and inside | map, and verify l2.handles() lists it.
 	r2 := ev.EvalCellWithCwd(ctx, `
-files = host.ls(".") | where type == "file"
-stats = files | map f => file_stat(host, f.name) | sort n desc
-single = file_stat(host, "x.txt")
-emit(stats)
-emit(single)
-emit(handles())
+files = local.ls(".") | where type == "file"
+stats = files | map f => file_stat(local, f.name) | sort n desc
+single = file_stat(local, "x.txt")
+stats | emit
+single | emit
+l2.handles() | emit
 `, dir)
 	if r2.Failure != nil {
 		t.Fatalf("calling fn failed: %s", r2.Failure.Format())
@@ -591,14 +604,14 @@ emit(handles())
 		t.Fatalf("unexpected single record: %q", r2.Emits[1].Text)
 	}
 	if !strings.Contains(r2.Emits[2].Text, "file_stat") || !strings.Contains(r2.Emits[2].Text, "fn(t, name)") {
-		t.Fatalf("expected handles() to list recipe, got: %q", r2.Emits[2].Text)
+		t.Fatalf("expected l2.handles() to list recipe, got: %q", r2.Emits[2].Text)
 	}
 
 	// Preflight checks: immutability, arity, and bare recipe value rejection.
 	if r := ev.EvalCell(ctx, `fn file_stat(a) { a }`); r.Failure == nil || !strings.Contains(r.Failure.Error, "immutable") {
 		t.Fatalf("expected immutability error on fn redefinition, got: %+v", r.Failure)
 	}
-	if r := ev.EvalCell(ctx, `bad = file_stat(host)`); r.Failure == nil || !strings.Contains(r.Failure.Error, "expects 2 argument") {
+	if r := ev.EvalCell(ctx, `bad = file_stat(local)`); r.Failure == nil || !strings.Contains(r.Failure.Error, "expects 2 argument") {
 		t.Fatalf("expected arity error, got: %+v", r.Failure)
 	}
 	if r := ev.EvalCell(ctx, `ref = file_stat`); r.Failure == nil || !strings.Contains(r.Failure.Error, "cannot be used as a bare value") {
@@ -611,7 +624,7 @@ fn write_then_fail(t, p) {
   w = t.write(p, "written")
   t.read("/does/not/exist/recipe")
 }
-out = write_then_fail(host, "created.txt")
+out = write_then_fail(local, "created.txt")
 `, dir)
 	if rEff.Failure == nil || len(rEff.Failure.EffectsCommitted) != 1 {
 		t.Fatalf("expected 1 committed effect from failing recipe, got: %+v", rEff.Failure)
@@ -623,18 +636,17 @@ func TestExecStdoutStderrViewsAndJobTailStream(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
-out = host.exec("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2", effect="@readonly")
+out = @ro local.exec("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2")
 parsed = out.stdout | json
 err_lines = out.stderr
-emit(parsed)
-emit(err_lines)
+parsed | emit
+err_lines | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("stdout/stderr cell failed: %s", res.Failure.Format())
 	}
-	if !strings.Contains(res.Receipts[1], "stderr=1") {
-		t.Fatalf("expected stderr=1 hint in receipt, got: %s", res.Receipts[1])
+	if !strings.Contains(res.Receipts[0], "stderr=1") {
+		t.Fatalf("expected stderr=1 hint in receipt, got: %s", res.Receipts[0])
 	}
 	if !strings.Contains(res.Emits[0].Text, "ok: true") {
 		t.Fatalf("expected clean JSON parsed from out.stdout, got: %q", res.Emits[0].Text)
@@ -647,8 +659,8 @@ emit(err_lines)
 	tmp := filepath.Join(t.TempDir(), "plain.txt")
 	_ = os.WriteFile(tmp, []byte("hello\n"), 0o644)
 	rBad := ev.EvalCell(ctx, `
-f = host.read("`+tmp+`")
-emit(f.stderr)
+f = local.read("`+tmp+`")
+f.stderr | emit
 `)
 	if rBad.Failure == nil || !strings.Contains(rBad.Failure.Error, "non-exec Lines") {
 		t.Fatalf("expected error accessing .stderr on read() handle, got: %+v", rBad.Failure)
@@ -656,10 +668,10 @@ emit(f.stderr)
 
 	// Detached job supports stream="stdout" and stream="stderr" in job.tail().
 	rJob := ev.EvalCell(ctx, `
-job = host.run("echo out_line; echo err_line >&2", effect="@readonly")
-w = job.wait("3s")
-emit(job.tail(10, stream="stdout"))
-emit(job.tail(10, stream="stderr"))
+job = @ro local.run("echo out_line; echo err_line >&2")
+w = job.wait(3s)
+job.tail(10, stream="stdout") | emit
+job.tail(10, stream="stderr") | emit
 `)
 	if rJob.Failure != nil {
 		t.Fatalf("job.tail stream cell failed: %s", rJob.Failure.Format())
@@ -676,27 +688,26 @@ func TestStructuralReceiptPeeksAndPeekBuiltin(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "f1.txt"), []byte("hi\n"), 0o644)
 
 	res := ev.EvalCellWithCwd(ctx, `
-host = local()
-tbl = host.ls(".")
+tbl = local.ls(".")
 rec = { service: "billing", mem_mb: 2048 }
 short = "ready"
-logs = peek(host.exec("seq 1 20", effect="@readonly"), 2)
-emit(logs | count)
+logs = @ro local.exec("seq 1 20") | peek 2
+logs | count | emit
 `, dir)
 	if res.Failure != nil {
 		t.Fatalf("peek test failed: %s", res.Failure.Format())
 	}
-	if !strings.Contains(res.Receipts[1], "Table(1 rows: name, type, size, mode)") {
-		t.Fatalf("expected inline table columns in receipt, got: %s", res.Receipts[1])
+	if !strings.Contains(res.Receipts[0], "Table(1 rows: name, type, size, mode)") {
+		t.Fatalf("expected inline table columns in receipt, got: %s", res.Receipts[0])
 	}
-	if !strings.Contains(res.Receipts[2], "Record(2 fields: service, mem_mb)") {
-		t.Fatalf("expected inline record keys in receipt, got: %s", res.Receipts[2])
+	if !strings.Contains(res.Receipts[1], "Record(2 fields: service, mem_mb)") {
+		t.Fatalf("expected inline record keys in receipt, got: %s", res.Receipts[1])
 	}
-	if !strings.Contains(res.Receipts[3], `String(5 B: "ready")`) {
-		t.Fatalf("expected inline short string in receipt, got: %s", res.Receipts[3])
+	if !strings.Contains(res.Receipts[2], `String(5 B: "ready")`) {
+		t.Fatalf("expected inline short string in receipt, got: %s", res.Receipts[2])
 	}
-	if !strings.Contains(res.Receipts[4], "logs: Lines(20 lines,") {
-		t.Fatalf("expected full 20-line handle bound in L2, got: %s", res.Receipts[4])
+	if !strings.Contains(res.Receipts[3], "logs: Lines(20 lines,") || !strings.Contains(res.Receipts[3], "@readonly") {
+		t.Fatalf("expected full 20-line @readonly handle bound in L2, got: %s", res.Receipts[3])
 	}
 	if len(res.Emits) != 2 {
 		t.Fatalf("expected 2 emits (peek + count), got %d", len(res.Emits))
@@ -714,13 +725,12 @@ func TestStreamCombinatorsWaitAllWaitAnyMerge(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-host = local()
 cmds = ["echo alpha_done", "echo beta_out; echo beta_warn >&2"]
-jobs = cmds | map c => host.run(c, effect="@readonly")
-summary = wait_all(jobs, timeout="5s")
+jobs = cmds | map c => @ro local.run(c)
+summary = wait_all(jobs, timeout=5s)
 combined = merge(jobs, tail=20)
-emit(summary)
-emit(combined)
+summary | emit
+combined | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("wait_all/merge cell failed: %s", res.Failure.Format())
@@ -734,10 +744,10 @@ emit(combined)
 
 	// wait_any races two live jobs and wakes on the first pattern match.
 	resRace := ev.EvalCell(ctx, `
-slow = host.run("sleep 3; echo SLOW_READY", effect="@readonly")
-fast = host.run("sleep 0.05; echo FAST_READY port=9000; sleep 3", effect="@readonly")
-winner = wait_any(slow, fast, pattern="READY", timeout="3s")
-emit(winner)
+slow = @ro local.run("sleep 3; echo SLOW_READY")
+fast = @ro local.run("sleep 0.05; echo FAST_READY port=9000; sleep 3")
+winner = wait_any(slow, fast, pattern="READY", timeout=3s)
+winner | emit
 k1 = slow.kill()
 k2 = fast.kill()
 `)
@@ -753,12 +763,12 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `host = local()`)                                // turn 1
-	ev.EvalCell(ctx, `a = host.exec("echo one", effect="@readonly")`) // turn 2
-	ev.EvalCell(ctx, `b = host.exec("echo two", effect="@readonly")`) // turn 3
+	ev.EvalCell(ctx, `a0 = @ro local.exec("echo zero")`)  // turn 1
+	ev.EvalCell(ctx, `a = @ro local.exec("echo one")`)    // turn 2
+	ev.EvalCell(ctx, `b = @ro local.exec("echo two")`)    // turn 3
 
 	// Turn 4: default compact("...") covers turns 1..3 -> s1.
-	c1 := ev.EvalCell(ctx, `s1 = compact("chapter 1 done"); emit(s1)`)
+	c1 := ev.EvalCell(ctx, `s1 = compact("chapter 1 done"); s1 | emit`)
 	if c1.Failure != nil || len(c1.Compactions) != 1 {
 		t.Fatalf("s1 compact failed: %+v %+v", c1.Failure, c1.Compactions)
 	}
@@ -766,7 +776,7 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 		t.Fatalf("unexpected s1 record: %+v", c1.Compactions[0])
 	}
 
-	ev.EvalCell(ctx, `c = host.exec("echo three", effect="@readonly")`) // turn 5
+	ev.EvalCell(ctx, `c = @ro local.exec("echo three")`) // turn 5
 
 	// Turn 6: default compact("...") starts strictly after s1 (turns 4..5) -> s2.
 	c2 := ev.EvalCell(ctx, `s2 = compact("chapter 2 done")`)
@@ -777,10 +787,10 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 		t.Fatalf("unexpected s2 record: %+v", c2.Compactions[0])
 	}
 
-	ev.EvalCell(ctx, `d = host.exec("echo four", effect="@readonly")`) // turn 7
+	ev.EvalCell(ctx, `d = @ro local.exec("echo four")`) // turn 7
 
 	// Turn 8: compact("...", from="s2") rolls up s2..before turn 8 (turns 4..7) -> s3, keeping s1 untouched.
-	c3 := ev.EvalCell(ctx, `s3 = compact("chapters 2+3 rolled up", from="s2"); emit(l3.summaries())`)
+	c3 := ev.EvalCell(ctx, `s3 = compact("chapters 2+3 rolled up", from="s2"); l3.summaries() | emit`)
 	if c3.Failure != nil || len(c3.Compactions) != 1 {
 		t.Fatalf("s3 rollup compact failed: %+v", c3.Failure)
 	}
@@ -795,5 +805,15 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 	bad := ev.EvalCell(ctx, `x = compact("nope", from="s99")`)
 	if bad.Failure == nil || !strings.Contains(bad.Failure.Error, "s1, s2, s3") {
 		t.Fatalf("expected unknown summary error listing s1, s2, s3, got: %+v", bad.Failure)
+	}
+
+	// Verify @irreversible escalation logs @irreversible in l2.effects().
+	irPath := filepath.Join(t.TempDir(), "perm.txt")
+	resIr := ev.EvalCell(ctx, `
+w = @irreversible local.write("`+irPath+`", "permanent")
+l2.effects() | emit
+`)
+	if resIr.Failure != nil || !strings.Contains(resIr.Receipts[0], "@irreversible") || !strings.Contains(resIr.Emits[0].Text, "@irreversible") {
+		t.Fatalf("expected @irreversible effect in receipt and l2.effects(): receipts=%v emits=%+v err=%+v", resIr.Receipts, resIr.Emits, resIr.Failure)
 	}
 }

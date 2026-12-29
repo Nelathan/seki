@@ -37,7 +37,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 	r1, err := daemon.Send(sock, daemon.Request{
 		Method:  "eval",
 		Session: "s1",
-		Cell:    `host = local(); x = host.exec("printf 'a\nb\nc\n'")`,
+		Cell:    `x = local.exec("printf 'a\nb\nc\n'")`,
 	})
 	if err != nil || !r1.OK {
 		t.Fatalf("turn 1 failed: err=%v resp=%+v", err, r1)
@@ -47,7 +47,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 	r2, err := daemon.Send(sock, daemon.Request{
 		Method:  "eval",
 		Session: "s1",
-		Cell:    `emit(x | count)`,
+		Cell:    `x | count | emit`,
 	})
 	if err != nil || !r2.OK {
 		t.Fatalf("turn 2 failed: err=%v resp=%+v", err, r2)
@@ -66,7 +66,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 		Method:  "eval",
 		Session: "sA",
 		Cwd:     dirA,
-		Cell:    `h = local(); emit(h.read("id.txt"))`,
+		Cell:    `local.read("id.txt") | emit`,
 	})
 	if err != nil || !rA.OK || len(rA.Emits) != 1 || rA.Emits[0].Text != "from-A" {
 		t.Fatalf("session A cwd failed: err=%v resp=%+v", err, rA)
@@ -75,7 +75,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 		Method:  "eval",
 		Session: "sB",
 		Cwd:     dirB,
-		Cell:    `h = local(); emit(h.read("id.txt"))`,
+		Cell:    `local.read("id.txt") | emit`,
 	})
 	if err != nil || !rB.OK || len(rB.Emits) != 1 || rB.Emits[0].Text != "from-B" {
 		t.Fatalf("session B cwd failed: err=%v resp=%+v", err, rB)
@@ -122,8 +122,8 @@ func TestDaemonRestartPersistenceSpillAndTTL(t *testing.T) {
 		Method:  "eval",
 		Session: "persist-1",
 		Cell: `
-host = local()
-big = host.exec("seq 1 60; echo warn_from_stderr >&2", effect="@readonly")
+big = @ro local.exec("seq 1 60; echo warn_from_stderr >&2")
+dur = 45s
 fn last_line(x) {
   x | tail 1
 }
@@ -171,19 +171,20 @@ c = compact(1, 1, "initial capture")
 		Method:  "eval",
 		Session: "persist-1",
 		Cell: `
-emit(big.stdout | count)
-emit(big.stderr)
-emit(last_line(big.stdout))
-emit(l3.search("initial capture") | count)
+big.stdout | count | emit
+big.stderr | emit
+last_line(big.stdout) | emit
+l3.search("initial capture") | count | emit
+dur | emit
 `,
 	})
 	if err != nil || !r2.OK {
 		t.Fatalf("daemon #2 resume eval failed: err=%v resp=%+v", err, r2)
 	}
-	if len(r2.Emits) != 4 {
-		t.Fatalf("expected 4 emits after restart, got %d: %+v", len(r2.Emits), r2.Emits)
+	if len(r2.Emits) != 5 {
+		t.Fatalf("expected 5 emits after restart, got %d: %+v", len(r2.Emits), r2.Emits)
 	}
-	if r2.Emits[0].Text != "60" || r2.Emits[1].Text != "warn_from_stderr" || r2.Emits[2].Text != "60" || r2.Emits[3].Text != "1" {
+	if r2.Emits[0].Text != "60" || r2.Emits[1].Text != "warn_from_stderr" || r2.Emits[2].Text != "60" || r2.Emits[3].Text != "1" || r2.Emits[4].Text != "45s" {
 		t.Fatalf("unexpected resumed values: %+v", r2.Emits)
 	}
 

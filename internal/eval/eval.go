@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -108,6 +107,9 @@ func (ev *Evaluator) popEnv() {
 }
 
 func (ev *Evaluator) lookupIdent(name string) (val.Value, bool) {
+	if name == "local" {
+		return val.LocalTargetAt(ev.currentCwd), true
+	}
 	for i := len(ev.env) - 1; i >= 0; i-- {
 		if v, ok := ev.env[i][name]; ok {
 			return v, true
@@ -116,16 +118,16 @@ func (ev *Evaluator) lookupIdent(name string) (val.Value, bool) {
 	if ev.whereRow != nil {
 		if v, ok := ev.whereRow[name]; ok {
 			if v == nil {
-				return &val.NoneVal{}, true
+				return &val.NullVal{}, true
 			}
 			return v, true
 		}
-		// Inside shorthand `where`, missing table columns evaluate to None
+		// Inside shorthand `where`, missing table columns evaluate to null
 		// unless bound as an outer L2 handle.
 		if entry, ok := ev.Store.Get(name); ok {
 			return entry.Value, true
 		}
-		return &val.NoneVal{}, true
+		return &val.NullVal{}, true
 	}
 	if entry, ok := ev.Store.Get(name); ok {
 		return entry.Value, true
@@ -237,11 +239,13 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 			return res
 		}
 
-		if emitted != nil {
-			res.Emits = append(res.Emits, *emitted)
-			// Bare emit(...) statements don't bind a new L2 handle unless assigned.
+		if len(emitted) > 0 {
+			res.Emits = append(res.Emits, emitted...)
+			// Bare `... | emit` returns null and does not bind a throwaway L2 handle.
 			if bindName == "" {
-				continue
+				if _, isNull := v.(*val.NullVal); isNull {
+					continue
+				}
 			}
 		}
 
@@ -303,9 +307,11 @@ func isNonNilValue(v val.Value) bool {
 		return x != nil
 	case *val.BoolVal:
 		return x != nil
+	case *val.DurationVal:
+		return x != nil
 	case *val.ListVal:
 		return x != nil
-	case *val.NoneVal:
+	case *val.NullVal:
 		return x != nil
 	default:
 		return true
@@ -469,12 +475,25 @@ func exprLabel(e lang.Expr) string {
 		return lbl
 	case *lang.CallExpr:
 		return exprLabel(x.Callee) + "(...)"
+	case *lang.EffectExpr:
+		return x.Effect + " " + exprLabel(x.Expr)
 	default:
 		return ""
 	}
 }
 
-func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Expr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func parseDurationVal(v val.Value) (time.Duration, error) {
+	if dv, ok := v.(*val.DurationVal); ok {
+		return dv.V, nil
+	}
+	return time.ParseDuration(val.ScalarString(v))
+}
+
+func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Expr) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
+	return ev.evalExprWithEffect(ctx, turn, step, expr, "")
+}
+
+func (ev *Evaluator) evalExprWithEffect(ctx context.Context, turn, step int, expr lang.Expr, effectOverride val.EffectClass) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	switch e := expr.(type) {
 	case *lang.StringLit:
 		return &val.StringVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
@@ -484,8 +503,10 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 		return &val.FloatVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.BoolLit:
 		return &val.BoolVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
-	case *lang.NoneLit:
-		return &val.NoneVal{}, nil, val.EffectReadonly, nil, nil, nil
+	case *lang.NullLit:
+		return &val.NullVal{}, nil, val.EffectReadonly, nil, nil, nil
+	case *lang.DurationLit:
+		return &val.DurationVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.ListLit:
 		items := make([]val.Value, len(e.Items))
 		var effs []store.EffectEntry
@@ -656,15 +677,17 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 		default:
 			return nil, nil, efClass, nil, effs, fmt.Errorf("unsupported unary operator %q", e.Op)
 		}
+	case *lang.EffectExpr:
+		return ev.evalExprWithEffect(ctx, turn, step, e.Expr, val.EffectClass(e.Effect))
 	case *lang.FallbackExpr:
-		v, ex, efClass, em, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
+		v, ex, efClass, em, effs, err := ev.evalExprWithEffect(ctx, turn, step, e.Left, effectOverride)
 		if err == nil {
 			return v, ex, efClass, em, effs, nil
 		}
-		v2, ex2, efClass2, em2, effs2, err2 := ev.evalExpr(ctx, turn, step, e.Right)
-		return v2, ex2, efClass2, em2, append(effs, effs2...), err2
+		v2, ex2, efClass2, em2, effs2, err2 := ev.evalExprWithEffect(ctx, turn, step, e.Right, effectOverride)
+		return v2, ex2, efClass2, append(em, em2...), append(effs, effs2...), err2
 	case *lang.CallExpr:
-		return ev.evalCall(ctx, turn, step, e)
+		return ev.evalCall(ctx, turn, step, e, effectOverride)
 	case *lang.PipeExpr:
 		return ev.evalPipe(ctx, turn, step, e)
 	default:
@@ -691,62 +714,14 @@ func (ev *Evaluator) evalArgs(ctx context.Context, turn, step int, args []lang.A
 	return pos, kw, effs, nil
 }
 
-func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr, effectOverride val.EffectClass) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	// Builtin function call
 	if id, ok := call.Callee.(*lang.IdentExpr); ok {
-		if id.Name == "peek" {
-			if len(call.Args) < 1 {
-				return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("peek(expr, n=5) requires an expression")
-			}
-			targetVal, ex, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, call.Args[0].Value)
-			if err != nil {
-				return targetVal, ex, efClass, nil, effs, err
-			}
-			n := 5
-			if len(call.Args) > 1 {
-				pos, kw, ef2, err := ev.evalArgs(ctx, turn, step, call.Args[1:])
-				effs = append(effs, ef2...)
-				if err != nil {
-					return nil, ex, efClass, nil, effs, err
-				}
-				if len(pos) >= 1 {
-					if iv, ok := pos[0].(*val.IntVal); ok && iv.V > 0 {
-						n = int(iv.V)
-					}
-				}
-				if nv, ok := kw["n"]; ok {
-					if iv, ok := nv.(*val.IntVal); ok && iv.V > 0 {
-						n = int(iv.V)
-					}
-				}
-			}
-			previewText := formatPeek(targetVal, n, preflight.DefaultEmitMaxBytes)
-			lbl := exprLabel(call.Args[0].Value)
-			if lbl != "" {
-				lbl = "peek(" + lbl + ")"
-			} else {
-				lbl = "peek"
-			}
-			return targetVal, ex, efClass, &EmitOutput{Label: lbl, Text: previewText}, effs, nil
-		}
-
 		pos, kw, effs, err := ev.evalArgs(ctx, turn, step, call.Args)
 		if err != nil {
 			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 		switch id.Name {
-		case "local":
-			dir := ev.currentCwd
-			if len(pos) >= 1 {
-				argDir := val.ScalarString(pos[0])
-				if !filepath.IsAbs(argDir) && dir != "" {
-					dir = filepath.Join(dir, argDir)
-				} else {
-					dir = argDir
-				}
-				dir = filepath.Clean(dir)
-			}
-			return val.LocalTargetAt(dir), nil, val.EffectReadonly, nil, effs, nil
 		case "ssh":
 			if len(pos) < 1 {
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("ssh(host) requires a host string")
@@ -756,24 +731,6 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("ssh(host) expects String, got %s", pos[0].Kind())
 			}
 			return &val.TargetVal{Hops: []val.TargetHop{{Kind: "ssh", Arg: host.V}}}, nil, val.EffectReadonly, nil, effs, nil
-		case "emit":
-			if len(pos) < 1 {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("emit(expr, max_bytes=4096) requires an expression")
-			}
-			maxBytes := preflight.DefaultEmitMaxBytes
-			if mb, ok := kw["max_bytes"]; ok {
-				if iv, ok := mb.(*val.IntVal); ok {
-					maxBytes = int(iv.V)
-				}
-			}
-			proj := pos[0].Project()
-			if len(proj) > maxBytes {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf(
-					"emit projection is %s (exceeds max_bytes=%s); slice with `| tail N` or `| head N` or pass max_bytes=%d",
-					val.FormatBytes(len(proj)), val.FormatBytes(maxBytes), min(len(proj), preflight.HardEmitMaxBytes),
-				)
-			}
-			return pos[0], nil, val.EffectReadonly, &EmitOutput{Label: exprLabel(call.Args[0].Value), Text: string(proj)}, effs, nil
 		case "fail":
 			msg := "explicit fail()"
 			if len(pos) > 0 {
@@ -785,7 +742,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			//   compact("summary")                            -> after last summary .. before current turn
 			//   compact("merged summary", from="s2")          -> from summary s2 .. before current turn
 			//   compact("summary", from=3, to=7)              -> explicit turn range
-			//   compact(1, 3, "summary")                      -> legacy positional form
+			//   compact(1, 3, "summary")                      -> positional range form
 			var fromSummary string
 			var fromTurn, toTurn int
 			var summary string
@@ -843,63 +800,6 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 				"summary":      &val.StringVal{V: rec.Summary},
 			})
 			return out, nil, val.EffectReadonly, nil, effs, nil
-		case "preview":
-			if len(pos) < 1 {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("preview(template, bind={...}) requires a template string")
-			}
-			tpl, ok := pos[0].(*val.StringVal)
-			if !ok {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("preview template must be String, got %s", pos[0].Kind())
-			}
-			rendered := tpl.V
-			var bindRec *val.RecordVal
-			if len(pos) >= 2 {
-				bindRec, _ = pos[1].(*val.RecordVal)
-			}
-			if b, ok := kw["bind"]; ok {
-				bindRec, _ = b.(*val.RecordVal)
-			}
-			if bindRec != nil {
-				for _, k := range bindRec.Order {
-					rendered = strings.ReplaceAll(rendered, "{"+k+"}", val.ScalarString(bindRec.Fields[k]))
-				}
-			}
-			return &val.StringVal{V: rendered}, nil, val.EffectReadonly, nil, effs, nil
-		case "handles":
-			list := ev.Store.ListHandles()
-			recipes := ev.Store.ListRecipes()
-			cols := []string{"name", "summary", "effect"}
-			rows := make([]map[string]val.Value, 0, len(list)+len(recipes))
-			for _, h := range list {
-				rows = append(rows, map[string]val.Value{
-					"name":    &val.StringVal{V: h.Name},
-					"summary": &val.StringVal{V: h.Value.Summary()},
-					"effect":  &val.StringVal{V: string(h.Effect)},
-				})
-			}
-			for _, r := range recipes {
-				rows = append(rows, map[string]val.Value{
-					"name":    &val.StringVal{V: r.Name},
-					"summary": &val.StringVal{V: fmt.Sprintf("fn(%s)", strings.Join(r.Params, ", "))},
-					"effect":  &val.StringVal{V: string(val.EffectReadonly)},
-				})
-			}
-			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
-		case "effects":
-			list := ev.Store.ListEffects()
-			cols := []string{"seq", "turn", "step", "class", "action", "undo"}
-			rows := make([]map[string]val.Value, 0, len(list))
-			for _, e := range list {
-				rows = append(rows, map[string]val.Value{
-					"seq":    &val.IntVal{V: int64(e.Seq)},
-					"turn":   &val.IntVal{V: int64(e.CellTurn)},
-					"step":   &val.IntVal{V: int64(e.Step)},
-					"class":  &val.StringVal{V: string(e.Class)},
-					"action": &val.StringVal{V: e.Action},
-					"undo":   &val.StringVal{V: e.Undo},
-				})
-			}
-			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
 		case "wait_all":
 			ids, err := extractJobIDs("wait_all", pos)
 			if err != nil {
@@ -907,7 +807,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			timeout := 60 * time.Second
 			if tv, ok := kw["timeout"]; ok {
-				d, err := time.ParseDuration(val.ScalarString(tv))
+				d, err := parseDurationVal(tv)
 				if err != nil {
 					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_all timeout %q", val.ScalarString(tv))
 				}
@@ -926,7 +826,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			timeout := 60 * time.Second
 			if tv, ok := kw["timeout"]; ok {
-				d, err := time.ParseDuration(val.ScalarString(tv))
+				d, err := parseDurationVal(tv)
 				if err != nil {
 					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_any timeout %q", val.ScalarString(tv))
 				}
@@ -972,6 +872,49 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 
+		// l2 namespace
+		if id, ok := fe.Object.(*lang.IdentExpr); ok && id.Name == "l2" {
+			switch fe.Field {
+			case "handles":
+				list := ev.Store.ListHandles()
+				recipes := ev.Store.ListRecipes()
+				cols := []string{"name", "summary", "effect"}
+				rows := make([]map[string]val.Value, 0, len(list)+len(recipes))
+				for _, h := range list {
+					rows = append(rows, map[string]val.Value{
+						"name":    &val.StringVal{V: h.Name},
+						"summary": &val.StringVal{V: h.Value.Summary()},
+						"effect":  &val.StringVal{V: string(h.Effect)},
+					})
+				}
+				for _, r := range recipes {
+					rows = append(rows, map[string]val.Value{
+						"name":    &val.StringVal{V: r.Name},
+						"summary": &val.StringVal{V: fmt.Sprintf("fn(%s)", strings.Join(r.Params, ", "))},
+						"effect":  &val.StringVal{V: string(val.EffectReadonly)},
+					})
+				}
+				return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
+			case "effects":
+				list := ev.Store.ListEffects()
+				cols := []string{"seq", "turn", "step", "class", "action", "undo"}
+				rows := make([]map[string]val.Value, 0, len(list))
+				for _, e := range list {
+					rows = append(rows, map[string]val.Value{
+						"seq":    &val.IntVal{V: int64(e.Seq)},
+						"turn":   &val.IntVal{V: int64(e.CellTurn)},
+						"step":   &val.IntVal{V: int64(e.Step)},
+						"class":  &val.StringVal{V: string(e.Class)},
+						"action": &val.StringVal{V: e.Action},
+						"undo":   &val.StringVal{V: e.Undo},
+					})
+				}
+				return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
+			default:
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown l2 method %q", fe.Field)
+			}
+		}
+
 		// l3 namespace
 		if id, ok := fe.Object.(*lang.IdentExpr); ok && id.Name == "l3" {
 			switch fe.Field {
@@ -1008,7 +951,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 
 		switch recv := obj.(type) {
 		case *val.TargetVal:
-			return ev.evalTargetMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs)
+			return ev.evalTargetMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs, effectOverride)
 		case *val.RunningHandleVal:
 			return ev.evalJobMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs)
 		default:
@@ -1019,7 +962,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 	return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("expression is not callable")
 }
 
-func (ev *Evaluator) evalRecipe(ctx context.Context, turn, step int, recipe *store.RecipeEntry, args []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalRecipe(ctx context.Context, turn, step int, recipe *store.RecipeEntry, args []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	if ev.recipeDepth >= maxRecipeDepth {
 		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("recipe %q exceeded max call depth (%d)", recipe.Name, maxRecipeDepth)
 	}
@@ -1034,8 +977,9 @@ func (ev *Evaluator) evalRecipe(ctx context.Context, turn, step int, recipe *sto
 		ev.recipeDepth--
 	}()
 
-	var lastVal val.Value = &val.NoneVal{}
+	var lastVal val.Value = &val.NullVal{}
 	var lastExit *val.ExitVal
+	var emits []EmitOutput
 	efClass := val.EffectReadonly
 
 	for _, bs := range recipe.Body {
@@ -1048,25 +992,26 @@ func (ev *Evaluator) evalRecipe(ctx context.Context, turn, step int, recipe *sto
 		case *lang.ExprStmt:
 			expr = s.Expr
 		}
-		v, ex, ec, _, stepEffs, err := ev.evalExpr(ctx, turn, step, expr)
+		v, ex, ec, em, stepEffs, err := ev.evalExpr(ctx, turn, step, expr)
 		effs = append(effs, stepEffs...)
+		emits = append(emits, em...)
 		efClass = maxEffect(efClass, ec)
 		if err != nil {
-			return v, ex, efClass, nil, effs, err
+			return v, ex, efClass, emits, effs, err
 		}
 		if bindName != "" {
 			if _, exists := frame[bindName]; exists {
-				return nil, nil, efClass, nil, effs, fmt.Errorf("local %q in fn %s is immutable and already bound", bindName, recipe.Name)
+				return nil, nil, efClass, emits, effs, fmt.Errorf("local %q in fn %s is immutable and already bound", bindName, recipe.Name)
 			}
 			frame[bindName] = v
 		}
 		lastVal = v
 		lastExit = ex
 	}
-	return lastVal, lastExit, efClass, nil, effs, nil
+	return lastVal, lastExit, efClass, emits, effs, nil
 }
 
-func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry, effectOverride val.EffectClass) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	switch method {
 	case "cd":
 		if len(pos) < 1 {
@@ -1200,14 +1145,19 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		} else {
 			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit(path, old, new) requires old and new strings")
 		}
-		if !dryRun {
-			ef := ev.Store.LogEffect(turn, step, val.EffectCompensable, fmt.Sprintf("edit %s on %s (%d hunk(s))", path, target.Describe(), len(edits)), fmt.Sprintf("git checkout -- %s", path))
-			effs = append(effs, ef)
-		}
-		diffLines, ex, err := ev.Runner.Edit(ctx, target, path, edits, replaceAll, dryRun)
 		cls := val.EffectCompensable
 		if dryRun {
 			cls = val.EffectReadonly
+		} else if effectOverride == val.EffectIrreversible {
+			cls = val.EffectIrreversible
+		}
+		if !dryRun {
+			ef := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("edit %s on %s (%d hunk(s))", path, target.Describe(), len(edits)), fmt.Sprintf("git checkout -- %s", path))
+			effs = append(effs, ef)
+		}
+		diffLines, ex, err := ev.Runner.Edit(ctx, target, path, edits, replaceAll, dryRun)
+		if ex != nil {
+			ex.Effect = cls
 		}
 		return diffLines, ex, cls, nil, effs, err
 	case "write":
@@ -1222,14 +1172,19 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 				dryRun = bv.V
 			}
 		}
-		if !dryRun {
-			ef := ev.Store.LogEffect(turn, step, val.EffectCompensable, fmt.Sprintf("write %s on %s (%d B)", path, target.Describe(), len(content)), fmt.Sprintf("restore/rm %s", path))
-			effs = append(effs, ef)
-		}
-		ex, _, err := ev.Runner.Write(ctx, target, path, content, dryRun)
 		cls := val.EffectCompensable
 		if dryRun {
 			cls = val.EffectReadonly
+		} else if effectOverride == val.EffectIrreversible {
+			cls = val.EffectIrreversible
+		}
+		if !dryRun {
+			ef := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("write %s on %s (%d B)", path, target.Describe(), len(content)), fmt.Sprintf("restore/rm %s", path))
+			effs = append(effs, ef)
+		}
+		ex, _, err := ev.Runner.Write(ctx, target, path, content, dryRun)
+		if ex != nil {
+			ex.Effect = cls
 		}
 		return ex, ex, cls, nil, effs, err
 	case "exec", "run":
@@ -1242,9 +1197,9 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			timeout = 0 // detach immediately unless timeout specified
 		}
 		if tv, ok := kw["timeout"]; ok {
-			d, err := time.ParseDuration(val.ScalarString(tv))
+			d, err := parseDurationVal(tv)
 			if err != nil {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid timeout %q; use Go duration like \"30s\" or \"500ms\"", val.ScalarString(tv))
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid timeout %q; use a duration like 30s or 500ms", val.ScalarString(tv))
 			}
 			timeout = d
 		}
@@ -1253,17 +1208,8 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			onTimeout = val.ScalarString(ot)
 		}
 		effect := val.EffectCompensable
-		if efv, ok := kw["effect"]; ok {
-			switch val.ScalarString(efv) {
-			case "@compensable", "compensable":
-				effect = val.EffectCompensable
-			case "@irreversible", "irreversible":
-				effect = val.EffectIrreversible
-			case "@readonly", "readonly":
-				effect = val.EffectReadonly
-			default:
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid effect=%q; use @readonly, @compensable, or @irreversible", val.ScalarString(efv))
-			}
+		if effectOverride != "" {
+			effect = effectOverride
 		}
 		allowFail := false
 		if af, ok := kw["allow_fail"]; ok {
@@ -1293,7 +1239,7 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 	}
 }
 
-func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	switch method {
 	case "status":
 		rec, err := ev.Runner.JobStatus(job.ID)
@@ -1317,7 +1263,7 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 	case "wait":
 		var timeout time.Duration
 		if len(pos) >= 1 {
-			d, err := time.ParseDuration(val.ScalarString(pos[0]))
+			d, err := parseDurationVal(pos[0])
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait duration %q", val.ScalarString(pos[0]))
 			}
@@ -1327,18 +1273,18 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 		return ex, ex, val.EffectReadonly, nil, effs, err
 	case "wait_for":
 		if len(pos) < 1 {
-			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("job.wait_for(pattern, timeout=\"60s\") requires a regex pattern")
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("job.wait_for(pattern, timeout=60s) requires a regex pattern")
 		}
 		timeout := 60 * time.Second
 		if len(pos) >= 2 {
-			d, err := time.ParseDuration(val.ScalarString(pos[1]))
+			d, err := parseDurationVal(pos[1])
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_for timeout %q", val.ScalarString(pos[1]))
 			}
 			timeout = d
 		}
 		if tv, ok := kw["timeout"]; ok {
-			d, err := time.ParseDuration(val.ScalarString(tv))
+			d, err := parseDurationVal(tv)
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_for timeout %q", val.ScalarString(tv))
 			}
@@ -1356,7 +1302,7 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 	}
 }
 
-func (ev *Evaluator) evalBinary(ctx context.Context, turn, step int, e *lang.BinaryExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalBinary(ctx context.Context, turn, step int, e *lang.BinaryExpr) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	if e.Op == "&&" || e.Op == "||" {
 		lv, _, lClass, _, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
 		if err != nil {
@@ -1457,7 +1403,7 @@ func isTruthy(v val.Value) bool {
 	switch x := v.(type) {
 	case *val.BoolVal:
 		return x.V
-	case *val.NoneVal:
+	case *val.NullVal:
 		return false
 	case *val.IntVal:
 		return x.V != 0
@@ -1496,13 +1442,67 @@ func maxEffect(a, b val.EffectClass) val.EffectClass {
 	return a
 }
 
-func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.PipeExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
-	cur, ex, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, pipe.Input)
+func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.PipeExpr) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
+	cur, ex, efClass, emits, effs, err := ev.evalExpr(ctx, turn, step, pipe.Input)
 	if err != nil {
-		return nil, ex, efClass, nil, effs, err
+		return cur, ex, efClass, emits, effs, err
 	}
 
-	for _, st := range pipe.Stages {
+	for stIdx, st := range pipe.Stages {
+		switch st.Verb {
+		case "emit":
+			maxBytes := preflight.DefaultEmitMaxBytes
+			for _, a := range st.Args {
+				av, _, _, _, aEffs, err := ev.evalExpr(ctx, turn, step, a.Value)
+				effs = append(effs, aEffs...)
+				if err != nil {
+					return nil, ex, efClass, emits, effs, err
+				}
+				if a.Name == "" || a.Name == "max_bytes" {
+					if iv, ok := av.(*val.IntVal); ok {
+						if iv.V <= 0 || iv.V > preflight.HardEmitMaxBytes {
+							return nil, ex, efClass, emits, effs, fmt.Errorf("emit max_bytes=%d out of range (1..%d)", iv.V, preflight.HardEmitMaxBytes)
+						}
+						maxBytes = int(iv.V)
+					}
+				}
+			}
+			proj := cur.Project()
+			if len(proj) > maxBytes {
+				return nil, ex, efClass, emits, effs, fmt.Errorf(
+					"emit projection is %s (exceeds max_bytes=%s); slice with `| tail N` or `| head N` or pass `| emit %d`",
+					val.FormatBytes(len(proj)), val.FormatBytes(maxBytes), min(len(proj), preflight.HardEmitMaxBytes),
+				)
+			}
+			lbl := pipePrefixLabel(pipe, stIdx)
+			emits = append(emits, EmitOutput{Label: lbl, Text: string(proj)})
+			cur = &val.NullVal{}
+			continue
+		case "peek":
+			n := 5
+			for _, a := range st.Args {
+				av, _, _, _, aEffs, err := ev.evalExpr(ctx, turn, step, a.Value)
+				effs = append(effs, aEffs...)
+				if err != nil {
+					return nil, ex, efClass, emits, effs, err
+				}
+				if a.Name == "" || a.Name == "n" {
+					if iv, ok := av.(*val.IntVal); ok && iv.V > 0 {
+						n = int(iv.V)
+					}
+				}
+			}
+			lbl := pipePrefixLabel(pipe, stIdx)
+			if lbl != "" {
+				lbl = "peek: " + lbl
+			} else {
+				lbl = "peek"
+			}
+			emits = append(emits, EmitOutput{Label: lbl, Text: formatPeek(cur, n, preflight.DefaultEmitMaxBytes)})
+			// Pass cur, ex, efClass through unchanged so `x = expr | peek 5` binds full value in L2.
+			continue
+		}
+
 		var stageEffClass val.EffectClass
 		var stageEffs []store.EffectEntry
 		var stageErr error
@@ -1510,10 +1510,28 @@ func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.Pi
 		effs = append(effs, stageEffs...)
 		efClass = maxEffect(efClass, stageEffClass)
 		if stageErr != nil {
-			return nil, ex, efClass, nil, effs, stageErr
+			return nil, ex, efClass, emits, effs, stageErr
 		}
 	}
-	return cur, ex, efClass, nil, effs, nil
+	return cur, ex, efClass, emits, effs, nil
+}
+
+func pipePrefixLabel(pipe *lang.PipeExpr, stageIdx int) string {
+	lbl := exprLabel(pipe.Input)
+	for i := 0; i < stageIdx; i++ {
+		st := pipe.Stages[i]
+		lbl += " | " + st.Verb
+		for _, a := range st.Args {
+			if al := exprLabel(a.Value); al != "" {
+				if a.Name != "" {
+					lbl += " " + a.Name + "=" + al
+				} else {
+					lbl += " " + al
+				}
+			}
+		}
+	}
+	return lbl
 }
 
 func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input val.Value, st lang.PipeStage) (val.Value, val.EffectClass, []store.EffectEntry, error) {

@@ -3,6 +3,7 @@ package lang
 import (
 	"fmt"
 	"strconv"
+	"time"
 )
 
 type parser struct {
@@ -376,6 +377,30 @@ func (p *parser) parseMultiplicative() (Expr, error) {
 }
 
 func (p *parser) parseUnary() (Expr, error) {
+	if p.peek().Kind == TokAt {
+		atTok := p.next()
+		nameTok := p.peek()
+		if nameTok.Kind != TokIdent {
+			return nil, fmt.Errorf("%s: expected effect class after '@' (ro, readonly, compensable, or irreversible), got %q", nameTok.Span, nameTok.Text)
+		}
+		p.next()
+		var eff string
+		switch nameTok.Text {
+		case "ro", "readonly":
+			eff = "@readonly"
+		case "compensable":
+			eff = "@compensable"
+		case "irreversible":
+			eff = "@irreversible"
+		default:
+			return nil, fmt.Errorf("%s: unknown effect annotation @%s; use @ro, @readonly, @compensable, or @irreversible", nameTok.Span, nameTok.Text)
+		}
+		operand, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return &EffectExpr{Span: atTok.Span, Effect: eff, Expr: operand}, nil
+	}
 	if p.peek().Kind == TokBang || p.peek().Kind == TokMinus {
 		tok := p.next()
 		operand, err := p.parseUnary()
@@ -504,8 +529,8 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return &BoolLit{Span: tok.Span, Value: true}, nil
 		case "false":
 			return &BoolLit{Span: tok.Span, Value: false}, nil
-		case "None", "null":
-			return &NoneLit{Span: tok.Span}, nil
+		case "null":
+			return &NullLit{Span: tok.Span}, nil
 		default:
 			return &IdentExpr{Span: tok.Span, Name: tok.Text}, nil
 		}
@@ -526,6 +551,13 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return nil, fmt.Errorf("%s: invalid float %q", tok.Span, tok.Text)
 		}
 		return &FloatLit{Span: tok.Span, Value: f}, nil
+	case TokDuration:
+		p.next()
+		d, err := time.ParseDuration(tok.Text)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid duration literal %q; use e.g. 500ms, 30s, 2m, 1h", tok.Span, tok.Text)
+		}
+		return &DurationLit{Span: tok.Span, Text: tok.Text, Value: d}, nil
 	case TokLParen:
 		p.next()
 		p.skipNewlines()
