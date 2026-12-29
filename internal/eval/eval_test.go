@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -890,5 +891,111 @@ levels | count_by | emit
 	h := ev.EvalCell(ctx, `tbl | group_by service`)
 	if h.Failure == nil || !strings.Contains(h.Failure.Error, `did you mean "count_by"`) {
 		t.Fatalf("expected count_by hint for group_by, got: %+v", h.Failure)
+	}
+}
+
+func TestBraceGlobLinesStartLineEmitSalvageNestedAndNanJSON(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "a.py"), []byte("line1\nbet_py\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "b.md"), []byte("bet_md\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "c.rs"), []byte("bet_rs\n"), 0o644)
+
+	var sb strings.Builder
+	for i := 1; i <= 10; i++ {
+		sb.WriteString("row_")
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteByte('\n')
+	}
+	_ = os.WriteFile(filepath.Join(dir, "ten.txt"), []byte(sb.String()), 0o644)
+
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	// 1. Brace expansion in local.grep and local.glob.
+	res1 := ev.EvalCellWithCwd(ctx, `
+gh = local.grep("bet_", glob="*.{py,md}") | sort path
+gf = local.glob("*.{py,md}") | sort path
+gh | emit
+gf | emit
+`, dir)
+	if res1.Failure != nil {
+		t.Fatalf("brace glob/grep failed: %s", res1.Failure.Format())
+	}
+	if !strings.Contains(res1.Emits[0].Text, "a.py") || !strings.Contains(res1.Emits[0].Text, "b.md") || strings.Contains(res1.Emits[0].Text, "c.rs") {
+		t.Fatalf("unexpected brace grep output: %q", res1.Emits[0].Text)
+	}
+	if !strings.Contains(res1.Emits[1].Text, "a.py") || !strings.Contains(res1.Emits[1].Text, "b.md") || strings.Contains(res1.Emits[1].Text, "c.rs") {
+		t.Fatalf("unexpected brace glob output: %q", res1.Emits[1].Text)
+	}
+
+	// 2. Lines StartLine preservation across slices, tail, nl, and numbered grep.
+	res2 := ev.EvalCellWithCwd(ctx, `
+f = local.read("ten.txt")
+f[3:6] | nl | emit
+f | tail 2 | nl | emit
+f[5:10] | grep "row_8" numbered=true | emit
+`, dir)
+	if res2.Failure != nil {
+		t.Fatalf("StartLine test failed: %s", res2.Failure.Format())
+	}
+	if res2.Emits[0].Text != "4: row_4\n5: row_5\n6: row_6" {
+		t.Fatalf("expected 4..6 line numbers on slice | nl, got: %q", res2.Emits[0].Text)
+	}
+	if res2.Emits[1].Text != "9: row_9\n10: row_10" {
+		t.Fatalf("expected 9..10 line numbers on tail 2 | nl, got: %q", res2.Emits[1].Text)
+	}
+	if res2.Emits[2].Text != "8: row_8" {
+		t.Fatalf("expected line 8 on sliced numbered grep, got: %q", res2.Emits[2].Text)
+	}
+
+	// 3. x = expr | emit salvages x on byte cap error and reports exact bytes.
+	res3 := ev.EvalCellWithCwd(ctx, `big = local.read("ten.txt") | emit 10`, dir)
+	if res3.Failure == nil {
+		t.Fatalf("expected emit cap failure")
+	}
+	if _, ok := res3.Failure.SalvagedHandles["big"]; !ok {
+		t.Fatalf("expected big to be salvaged on emit cap failure, got: %+v", res3.Failure.SalvagedHandles)
+	}
+	if !strings.Contains(res3.Failure.Error, "B (exceeds max_bytes=10 B)") {
+		t.Fatalf("expected exact byte count in emit cap error, got: %s", res3.Failure.Error)
+	}
+	// Follow-up slice of salvaged handle works without re-reading.
+	res3b := ev.EvalCellWithCwd(ctx, `big | head 1 | emit`, dir)
+	if res3b.Failure != nil || res3b.Emits[0].Text != "row_1" {
+		t.Fatalf("expected salvaged handle big to be usable, got: %+v %+v", res3b.Emits, res3b.Failure)
+	}
+
+	// 4. Nested Record/List emit expansion.
+	res4 := ev.EvalCellWithCwd(ctx, `
+nested = { items: [{ k: "a", n: 1 }, { k: "b", n: 2 }], meta: { ok: true, tags: ["x", "y"] } }
+nested | emit
+`, dir)
+	if res4.Failure != nil {
+		t.Fatalf("nested emit failed: %s", res4.Failure.Format())
+	}
+	if strings.Contains(res4.Emits[0].Text, "List(2 items)") || strings.Contains(res4.Emits[0].Text, "Record(") {
+		t.Fatalf("expected nested record/list to expand on emit, got:\n%s", res4.Emits[0].Text)
+	}
+	if !strings.Contains(res4.Emits[0].Text, "k: a, n: 1") || !strings.Contains(res4.Emits[0].Text, "tags: [x, y]") {
+		t.Fatalf("unexpected nested emit output:\n%s", res4.Emits[0].Text)
+	}
+
+	// 5. Python NaN / Infinity in | json and | jsonl (preserving quoted "NaN").
+	res5 := ev.EvalCellWithCwd(ctx, `
+raw = "{\"step\": 50, \"ctx_gain\": NaN, \"pos_inf\": Infinity, \"neg_inf\": -Infinity, \"label\": \"NaN\"}"
+parsed = raw | json
+parsed | emit
+jl = "{\"a\": 1, \"b\": NaN}\n{\"a\": 2, \"b\": 3.5}"
+jlt = jl | jsonl
+jlt | emit
+`, dir)
+	if res5.Failure != nil {
+		t.Fatalf("NaN JSON parse failed: %s", res5.Failure.Format())
+	}
+	if !strings.Contains(res5.Emits[0].Text, "ctx_gain: null") || !strings.Contains(res5.Emits[0].Text, "label: NaN") || !strings.Contains(res5.Emits[0].Text, "neg_inf: null") {
+		t.Fatalf("unexpected NaN json projection: %s", res5.Emits[0].Text)
+	}
+	if !strings.Contains(res5.Emits[1].Text, "3.5") || !strings.Contains(res5.Emits[1].Text, "null") {
+		t.Fatalf("unexpected NaN jsonl table: %s", res5.Emits[1].Text)
 	}
 }

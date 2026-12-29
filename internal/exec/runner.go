@@ -1110,6 +1110,7 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 	start := time.Now()
 	if r.isPureLocal(target) {
 		rawRoot, relPat := splitGlobRoot(pattern)
+		relPats := expandBraces(relPat)
 		walkRoot := resolveLocalPath(target, rawRoot)
 		isAbsPat := filepath.IsAbs(pattern)
 		includeGit := strings.Contains(filepath.ToSlash(pattern), ".git")
@@ -1130,7 +1131,7 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 				return nil
 			}
 			relSlash := filepath.ToSlash(rel)
-			if !matchDoubleStar(relPat, relSlash) {
+			if !matchAnyDoubleStar(relPats, relSlash) {
 				return nil
 			}
 			info, err := d.Info()
@@ -1303,6 +1304,7 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 		if !info.IsDir() {
 			_ = searchFile(walkRoot)
 		} else {
+			globPats := expandBraces(globPat)
 			err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					return nil
@@ -1319,8 +1321,7 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 				if globPat != "" {
 					rel, relErr := filepath.Rel(walkRoot, p)
 					relSlash := filepath.ToSlash(rel)
-					baseOk, _ := filepath.Match(globPat, d.Name())
-					if relErr != nil || (!baseOk && !matchDoubleStar(globPat, relSlash)) {
+					if relErr != nil || !matchAnyGlobOrBase(globPats, d.Name(), relSlash) {
 						return nil
 					}
 				}
@@ -1344,7 +1345,9 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 		flags = append(flags, fmt.Sprintf("-A%d", after))
 	}
 	if globPat != "" {
-		flags = append(flags, "--include="+shellQuote(globPat))
+		for _, gp := range expandBraces(globPat) {
+			flags = append(flags, "--include="+shellQuote(gp))
+		}
 	}
 	cmd := fmt.Sprintf("grep %s -- %s %s || true", strings.Join(flags, " "), shellQuote(pattern), shellQuote(searchPath))
 	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly, true)
@@ -1392,7 +1395,7 @@ func splitGlobRoot(pattern string) (string, string) {
 	clean := filepath.ToSlash(pattern)
 	parts := strings.Split(clean, "/")
 	i := 0
-	for i < len(parts) && !strings.ContainsAny(parts[i], "*?[") {
+	for i < len(parts) && !strings.ContainsAny(parts[i], "*?[{") {
 		i++
 	}
 	if i == 0 {
@@ -1406,6 +1409,106 @@ func splitGlobRoot(pattern string) (string, string) {
 		return root, "*"
 	}
 	return root, strings.Join(parts[i:], "/")
+}
+
+// expandBraces expands shell-style `{a,b,c}` brace groups (e.g. `*.{py,md,txt}`)
+// into individual glob patterns, capped at 64 combinations.
+func expandBraces(pattern string) []string {
+	if pattern == "" || !strings.Contains(pattern, "{") {
+		return []string{pattern}
+	}
+	const maxExpanded = 64
+	out := []string{pattern}
+	for {
+		expanded := false
+		var next []string
+		for _, p := range out {
+			openIdx := strings.IndexByte(p, '{')
+			if openIdx < 0 {
+				next = append(next, p)
+				continue
+			}
+			closeIdx := -1
+			depth := 0
+			for i := openIdx; i < len(p); i++ {
+				if p[i] == '{' {
+					depth++
+				} else if p[i] == '}' {
+					depth--
+					if depth == 0 {
+						closeIdx = i
+						break
+					}
+				}
+			}
+			if closeIdx < 0 {
+				next = append(next, p)
+				continue
+			}
+			inner := p[openIdx+1 : closeIdx]
+			alts := splitTopLevelCommas(inner)
+			if len(alts) <= 1 {
+				next = append(next, p)
+				continue
+			}
+			expanded = true
+			prefix := p[:openIdx]
+			suffix := p[closeIdx+1:]
+			for _, alt := range alts {
+				if len(next) >= maxExpanded {
+					break
+				}
+				next = append(next, prefix+alt+suffix)
+			}
+		}
+		out = next
+		if !expanded || len(out) >= maxExpanded {
+			break
+		}
+	}
+	return out
+}
+
+func splitTopLevelCommas(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func matchAnyDoubleStar(patterns []string, path string) bool {
+	for _, pat := range patterns {
+		if matchDoubleStar(pat, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAnyGlobOrBase(patterns []string, base, relSlash string) bool {
+	for _, pat := range patterns {
+		if ok, _ := filepath.Match(pat, base); ok {
+			return true
+		}
+		if matchDoubleStar(pat, relSlash) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchDoubleStar matches slash-separated paths against a pattern supporting `**`.

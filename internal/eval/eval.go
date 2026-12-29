@@ -1477,9 +1477,12 @@ func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.Pi
 			}
 			proj := cur.Project()
 			if len(proj) > maxBytes {
-				return nil, ex, efClass, emits, effs, fmt.Errorf(
-					"emit projection is %s (exceeds max_bytes=%s); slice with `| tail N` or `| head N` or pass `| emit %d`",
-					val.FormatBytes(len(proj)), val.FormatBytes(maxBytes), min(len(proj), preflight.HardEmitMaxBytes),
+				// Return cur alongside the error so EvalCellWithCwd salvages it
+				// under bindName (or auto-handle) and the agent does not have to
+				// re-run the LHS command just to slice it.
+				return cur, ex, efClass, emits, effs, fmt.Errorf(
+					"emit projection is %s B (exceeds max_bytes=%s B); slice with `| tail N` or `| head N` or pass `| emit %d`",
+					val.FormatComma(len(proj)), val.FormatComma(maxBytes), min(len(proj), preflight.HardEmitMaxBytes),
 				)
 			}
 			lbl := pipePrefixLabel(pipe, stIdx)
@@ -1562,7 +1565,8 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			if n >= len(x.Lines) {
 				return x, val.EffectReadonly, nil, nil
 			}
-			return val.NewLinesFromSlice(x.Lines[len(x.Lines)-n:]), val.EffectReadonly, nil, nil
+			offset := len(x.Lines) - n
+			return val.NewLinesFromSliceAt(x.Lines[offset:], x.BaseLine()+offset), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			if n >= len(x.Rows) {
 				return x, val.EffectReadonly, nil, nil
@@ -1595,7 +1599,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			if n >= len(x.Lines) {
 				return x, val.EffectReadonly, nil, nil
 			}
-			return val.NewLinesFromSlice(x.Lines[:n]), val.EffectReadonly, nil, nil
+			return val.NewLinesFromSliceAt(x.Lines[:n], x.BaseLine()), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			if n >= len(x.Rows) {
 				return x, val.EffectReadonly, nil, nil
@@ -1719,11 +1723,12 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			lines = val.NewLines(string(input.Project()))
 		}
 		var out []string
+		base := lines.BaseLine()
 		if before <= 0 && after <= 0 {
 			for idx, l := range lines.Lines {
 				if re.MatchString(l) {
 					if numbered {
-						out = append(out, fmt.Sprintf("%d: %s", idx+1, l))
+						out = append(out, fmt.Sprintf("%d: %s", base+idx, l))
 					} else {
 						out = append(out, l)
 					}
@@ -1799,11 +1804,12 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		if !ok {
 			lines = val.NewLines(string(input.Project()))
 		}
+		base := lines.BaseLine()
 		out := make([]string, len(lines.Lines))
 		for i, l := range lines.Lines {
-			out[i] = fmt.Sprintf("%d: %s", i+1, l)
+			out[i] = fmt.Sprintf("%d: %s", base+i, l)
 		}
-		return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
+		return val.NewLinesFromSliceAt(out, base), val.EffectReadonly, nil, nil
 
 	case "where":
 		if lam, ok := st.Args[0].Value.(*lang.LambdaExpr); ok {
@@ -1916,6 +1922,12 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			}
 			var item any
 			if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
+				if sanitized, changed := val.SanitizeNonStandardJSON([]byte(trimmed)); changed {
+					if err2 := json.Unmarshal(sanitized, &item); err2 == nil {
+						parsed = append(parsed, item)
+						continue
+					}
+				}
 				return nil, val.EffectReadonly, nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
 			}
 			parsed = append(parsed, item)
@@ -2326,7 +2338,7 @@ func sliceValue(v val.Value, startPtr, endPtr *int) (val.Value, error) {
 	switch x := v.(type) {
 	case *val.LinesVal:
 		s, e := clampRange(len(x.Lines), startPtr, endPtr)
-		return val.NewLinesFromSlice(x.Lines[s:e]), nil
+		return val.NewLinesFromSliceAt(x.Lines[s:e], x.BaseLine()+s), nil
 	case *val.TableVal:
 		s, e := clampRange(len(x.Rows), startPtr, endPtr)
 		return &val.TableVal{Columns: x.Columns, Rows: x.Rows[s:e]}, nil

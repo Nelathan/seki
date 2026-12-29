@@ -796,8 +796,8 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 							Step: step,
 							Span: st.Span,
 							Message: fmt.Sprintf(
-								"%s | emit is %s (exceeds max_bytes=%s); slice with `%s | tail 20 | emit` or `%s | head 20 | emit`",
-								id.Name, val.FormatBytes(meta.ByteSize), val.FormatBytes(maxBytes), id.Name, id.Name,
+								"%s | emit is %s B (exceeds max_bytes=%s B); slice with `%s | tail 20 | emit` or `%s | head 20 | emit` or pass `%s | emit %d`",
+								id.Name, val.FormatComma(meta.ByteSize), val.FormatComma(maxBytes), id.Name, id.Name, id.Name, min(meta.ByteSize, HardEmitMaxBytes),
 							),
 						}
 					}

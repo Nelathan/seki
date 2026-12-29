@@ -72,6 +72,7 @@ func (*BlobVal) isValue()          {}
 type LinesVal struct {
 	Lines      []string
 	Bytes      int
+	StartLine  int // 1-based origin line number; 0 or 1 means line 1
 	HasStreams bool
 	Stdout     []string
 	Stderr     []string
@@ -105,6 +106,10 @@ func NewExecLines(combined, stdout, stderr string) *LinesVal {
 }
 
 func NewLinesFromSlice(lines []string) *LinesVal {
+	return NewLinesFromSliceAt(lines, 1)
+}
+
+func NewLinesFromSliceAt(lines []string, startLine int) *LinesVal {
 	n := 0
 	for i, l := range lines {
 		n += len(l)
@@ -114,7 +119,17 @@ func NewLinesFromSlice(lines []string) *LinesVal {
 	}
 	cp := make([]string, len(lines))
 	copy(cp, lines)
-	return &LinesVal{Lines: cp, Bytes: n}
+	if startLine < 1 {
+		startLine = 1
+	}
+	return &LinesVal{Lines: cp, Bytes: n, StartLine: startLine}
+}
+
+func (l *LinesVal) BaseLine() int {
+	if l != nil && l.StartLine > 1 {
+		return l.StartLine
+	}
+	return 1
 }
 
 func (l *LinesVal) Kind() Kind { return KindLines }
@@ -235,19 +250,7 @@ func (r *RecordVal) Summary() string {
 	return fmt.Sprintf("Record(%d fields: %s%s)", len(r.Fields), strings.Join(keys, ", "), suffix)
 }
 func (r *RecordVal) Project() []byte {
-	var buf bytes.Buffer
-	buf.WriteString("{ ")
-	for i, k := range r.Order {
-		if i > 0 {
-			buf.WriteString(", ")
-		}
-		v := r.Fields[k]
-		buf.WriteString(k)
-		buf.WriteString(": ")
-		buf.WriteString(ScalarString(v))
-	}
-	buf.WriteString(" }")
-	return buf.Bytes()
+	return []byte(projectStructured(r, 0))
 }
 func (*RecordVal) isValue() {}
 
@@ -259,11 +262,98 @@ type JsonVal struct {
 func NewJson(raw []byte) (*JsonVal, error) {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if sanitized, changed := SanitizeNonStandardJSON(raw); changed {
+			if err2 := json.Unmarshal(sanitized, &parsed); err2 == nil {
+				return &JsonVal{Raw: sanitized, Parsed: parsed}, nil
+			}
+		}
 		return nil, err
 	}
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	return &JsonVal{Raw: cp, Parsed: parsed}, nil
+}
+
+// SanitizeNonStandardJSON replaces unquoted Python/JS numeric tokens (NaN,
+// Infinity, -Infinity, +Infinity) outside JSON string literals with `null` so
+// Go's strict encoding/json parser and disk persistence handle ML outputs cleanly.
+func SanitizeNonStandardJSON(raw []byte) ([]byte, bool) {
+	out := make([]byte, 0, len(raw))
+	inStr := false
+	esc := false
+	changed := false
+	i := 0
+	n := len(raw)
+
+	isTokBoundary := func(b byte) bool {
+		switch b {
+		case ' ', '\t', '\r', '\n', ',', ':', '[', ']', '{', '}':
+			return true
+		}
+		return false
+	}
+
+	matchBare := func(pos int, tok string) bool {
+		if pos+len(tok) > n || string(raw[pos:pos+len(tok)]) != tok {
+			return false
+		}
+		if pos > 0 && !isTokBoundary(raw[pos-1]) {
+			return false
+		}
+		if pos+len(tok) < n && !isTokBoundary(raw[pos+len(tok)]) {
+			return false
+		}
+		return true
+	}
+
+	for i < n {
+		b := raw[i]
+		if inStr {
+			out = append(out, b)
+			if esc {
+				esc = false
+			} else if b == '\\' {
+				esc = true
+			} else if b == '"' {
+				inStr = false
+			}
+			i++
+			continue
+		}
+		if b == '"' {
+			inStr = true
+			out = append(out, b)
+			i++
+			continue
+		}
+		if matchBare(i, "-Infinity") {
+			out = append(out, "null"...)
+			i += len("-Infinity")
+			changed = true
+			continue
+		}
+		if matchBare(i, "+Infinity") {
+			out = append(out, "null"...)
+			i += len("+Infinity")
+			changed = true
+			continue
+		}
+		if matchBare(i, "Infinity") {
+			out = append(out, "null"...)
+			i += len("Infinity")
+			changed = true
+			continue
+		}
+		if matchBare(i, "NaN") {
+			out = append(out, "null"...)
+			i += len("NaN")
+			changed = true
+			continue
+		}
+		out = append(out, b)
+		i++
+	}
+	return out, changed
 }
 
 func (j *JsonVal) Kind() Kind { return KindJson }
@@ -427,13 +517,105 @@ type ListVal struct{ Items []Value }
 func (l *ListVal) Kind() Kind      { return KindList }
 func (l *ListVal) Summary() string { return fmt.Sprintf("List(%d items)", len(l.Items)) }
 func (l *ListVal) Project() []byte {
-	parts := make([]string, len(l.Items))
-	for i, it := range l.Items {
-		parts[i] = ScalarString(it)
-	}
-	return []byte("[" + strings.Join(parts, ", ") + "]")
+	return []byte(projectStructured(l, 0))
 }
 func (*ListVal) isValue() {}
+
+const maxProjectDepth = 6
+
+func hasNestedContainer(v Value) bool {
+	switch x := v.(type) {
+	case *RecordVal:
+		for _, k := range x.Order {
+			switch x.Fields[k].(type) {
+			case *RecordVal, *ListVal:
+				return true
+			}
+		}
+	case *ListVal:
+		for _, it := range x.Items {
+			switch it.(type) {
+			case *RecordVal, *ListVal:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func projectStructured(v Value, depth int) string {
+	if v == nil {
+		return "null"
+	}
+	if depth >= maxProjectDepth {
+		return ScalarString(v)
+	}
+	pad := strings.Repeat("  ", depth)
+	childPad := strings.Repeat("  ", depth+1)
+	switch x := v.(type) {
+	case *RecordVal:
+		if len(x.Order) == 0 {
+			return "{}"
+		}
+		if !hasNestedContainer(x) {
+			var buf strings.Builder
+			buf.WriteString("{ ")
+			for i, k := range x.Order {
+				if i > 0 {
+					buf.WriteString(", ")
+				}
+				buf.WriteString(k)
+				buf.WriteString(": ")
+				buf.WriteString(ScalarString(x.Fields[k]))
+			}
+			buf.WriteString(" }")
+			return buf.String()
+		}
+		var buf strings.Builder
+		buf.WriteString("{\n")
+		for i, k := range x.Order {
+			buf.WriteString(childPad)
+			buf.WriteString(k)
+			buf.WriteString(": ")
+			buf.WriteString(projectStructured(x.Fields[k], depth+1))
+			if i < len(x.Order)-1 {
+				buf.WriteByte(',')
+			}
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(pad)
+		buf.WriteByte('}')
+		return buf.String()
+
+	case *ListVal:
+		if len(x.Items) == 0 {
+			return "[]"
+		}
+		if !hasNestedContainer(x) {
+			parts := make([]string, len(x.Items))
+			for i, it := range x.Items {
+				parts[i] = ScalarString(it)
+			}
+			return "[" + strings.Join(parts, ", ") + "]"
+		}
+		var buf strings.Builder
+		buf.WriteString("[\n")
+		for i, it := range x.Items {
+			buf.WriteString(childPad)
+			buf.WriteString(projectStructured(it, depth+1))
+			if i < len(x.Items)-1 {
+				buf.WriteByte(',')
+			}
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(pad)
+		buf.WriteByte(']')
+		return buf.String()
+
+	default:
+		return ScalarString(v)
+	}
+}
 
 type NullVal struct{}
 
