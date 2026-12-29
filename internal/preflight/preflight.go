@@ -90,13 +90,13 @@ var targetMethodHints = map[string]string{
 }
 
 var pipeVerbHints = map[string]string{
-	"filter": "where",
-	"limit":  "head",
-	"take":   "head",
-	"len":    "count",
-	"wc":     "count",
-	"uniq":   "unique",
-	"sed":    "slice",
+	"filter":   "where",
+	"limit":    "head",
+	"take":     "head",
+	"len":      "count",
+	"wc":       "count",
+	"uniq":     "unique",
+	"sed":      "slice",
 	"lines_of": "lines",
 }
 
