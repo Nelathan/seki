@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -19,26 +20,54 @@ import (
 	"github.com/Nelathan/seki/internal/eval"
 	"github.com/Nelathan/seki/internal/exec"
 	"github.com/Nelathan/seki/internal/store"
+	"github.com/Nelathan/seki/internal/val"
 )
 
 // Request is a newline-delimited JSON-RPC request over the daemon Unix socket.
 type Request struct {
-	Method  string `json:"method"`            // "ping", "eval", "sessions", "shutdown"
-	Session string `json:"session,omitempty"` // defaults to "default"
-	Cell    string `json:"cell,omitempty"`
-	Cwd     string `json:"cwd,omitempty"` // caller working directory for local()
+	Method        string               `json:"method"`            // "ping", "eval", "agent_complete", "agent_reconcile", "sessions", "shutdown"
+	Session       string               `json:"session,omitempty"` // defaults to "default"
+	Cell          string               `json:"cell,omitempty"`
+	Cwd           string               `json:"cwd,omitempty"` // caller working directory for local()
+	StreamSpawns  bool                 `json:"stream_spawns,omitempty"`
+	AgentComplete *AgentCompleteParams `json:"agent_complete,omitempty"`
+}
+
+// StreamEvent is an optional mid-eval NDJSON frame emitted before the final
+// Response when Request.StreamSpawns is true so hosts dispatch async branches
+// immediately even if the same cell also waits on them.
+type StreamEvent struct {
+	Event string              `json:"event"` // "spawn"
+	Spawn *store.SpawnRequest `json:"spawn,omitempty"`
+}
+
+// AgentCompleteParams reports completion of an async sub-agent run from the
+// host client back to the parent session in the daemon.
+type AgentCompleteParams struct {
+	AgentID    string `json:"agent_id"`
+	Status     string `json:"status"` // "completed", "bailed", "blocked", "needs_input", "stopped", "timed_out", "failed", "aborted"
+	LastText   string `json:"last_text,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+	Tokens     int64  `json:"tokens,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Delivered  *bool  `json:"delivered,omitempty"` // nil defaults to true; set false during parent shutdown so resume notifies trunk
 }
 
 // Response is a newline-delimited JSON-RPC response.
 type Response struct {
-	OK          bool                     `json:"ok"`
-	Error       string                   `json:"error,omitempty"`
-	Turn        int                      `json:"turn,omitempty"`
-	Receipts    []string                 `json:"receipts,omitempty"`
-	Emits       []eval.EmitOutput        `json:"emits,omitempty"`
-	Compactions []store.CompactionRecord `json:"compactions,omitempty"`
-	Failure     *FailurePayload          `json:"failure,omitempty"`
-	Sessions    []SessionInfo            `json:"sessions,omitempty"`
+	OK              bool                     `json:"ok"`
+	Error           string                   `json:"error,omitempty"`
+	Turn            int                      `json:"turn,omitempty"`
+	Receipts        []string                 `json:"receipts,omitempty"`
+	Emits           []eval.EmitOutput        `json:"emits,omitempty"`
+	Compactions     []store.CompactionRecord `json:"compactions,omitempty"`
+	Spawns          []store.SpawnRequest     `json:"spawns,omitempty"`
+	Returned        bool                     `json:"returned,omitempty"`
+	ReturnStatus    string                   `json:"return_status,omitempty"`
+	Notification    string                   `json:"notification,omitempty"`
+	AlreadyNotified bool                     `json:"already_notified,omitempty"`
+	Failure         *FailurePayload          `json:"failure,omitempty"`
+	Sessions        []SessionInfo            `json:"sessions,omitempty"`
 }
 
 type FailurePayload struct {
@@ -145,12 +174,41 @@ func (s *Server) getOrCreateSession(id string) *session {
 	if st == nil {
 		st = store.NewSessionStore(id)
 	}
+	ev := eval.New(st, s.runner)
+	ev.Sessions = s
 	sess := &session{
 		store: st,
-		eval:  eval.New(st, s.runner),
+		eval:  ev,
 	}
 	s.sessions[id] = sess
 	return sess
+}
+
+// GetOrCreateChildStore implements eval.SessionProvider.
+func (s *Server) GetOrCreateChildStore(childSessionID string) *store.SessionStore {
+	return s.getOrCreateSession(childSessionID).store
+}
+
+// GetExistingStore implements eval.SessionProvider.
+func (s *Server) GetExistingStore(sessionID string) (*store.SessionStore, bool) {
+	s.mu.Lock()
+	sess, ok := s.sessions[sessionID]
+	s.mu.Unlock()
+	if ok {
+		return sess.store, true
+	}
+	if s.StateDir != "" {
+		sessDir := filepath.Join(s.sessionsRoot(), store.SafeSessionDirName(sessionID))
+		if _, err := os.Stat(filepath.Join(sessDir, "session.json")); err == nil {
+			return s.getOrCreateSession(sessionID).store, true
+		}
+	}
+	return nil, false
+}
+
+// SaveStore implements eval.SessionProvider.
+func (s *Server) SaveStore(st *store.SessionStore) error {
+	return st.Save()
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -219,15 +277,21 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// Allow large cells (up to 4 MB).
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(conn)
+	var writeMu sync.Mutex
+	writeFrame := func(v any) {
+		writeMu.Lock()
+		_ = enc.Encode(v)
+		writeMu.Unlock()
+	}
 
 	for scanner.Scan() {
 		var req Request
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
-			_ = enc.Encode(Response{OK: false, Error: "invalid JSON request: " + err.Error()})
+			writeFrame(Response{OK: false, Error: "invalid JSON request: " + err.Error()})
 			continue
 		}
-		resp := s.dispatch(ctx, &req)
-		_ = enc.Encode(resp)
+		resp := s.dispatch(ctx, &req, writeFrame)
+		writeFrame(resp)
 		if req.Method == "shutdown" {
 			s.Close()
 			return
@@ -235,7 +299,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, req *Request) Response {
+func (s *Server) dispatch(ctx context.Context, req *Request, writeFrame func(any)) Response {
 	switch req.Method {
 	case "ping":
 		return Response{OK: true}
@@ -263,16 +327,31 @@ func (s *Server) dispatch(ctx context.Context, req *Request) Response {
 	case "eval":
 		sess := s.getOrCreateSession(req.Session)
 		sess.mu.Lock()
+		if req.StreamSpawns && writeFrame != nil {
+			sess.eval.OnSpawn = func(sp store.SpawnRequest) {
+				spCopy := sp
+				writeFrame(StreamEvent{Event: "spawn", Spawn: &spCopy})
+			}
+		}
 		res := sess.eval.EvalCellWithCwd(ctx, req.Cell, req.Cwd)
+		sess.eval.OnSpawn = nil
 		_ = sess.store.Save()
 		sess.mu.Unlock()
 
+		spawns := res.Spawns
+		if req.StreamSpawns && writeFrame != nil {
+			// Spawns were already streamed mid-cell via StreamEvent frames.
+			spawns = nil
+		}
 		resp := Response{
-			OK:          res.Failure == nil,
-			Turn:        res.Turn,
-			Receipts:    res.Receipts,
-			Emits:       res.Emits,
-			Compactions: res.Compactions,
+			OK:           res.Failure == nil,
+			Turn:         res.Turn,
+			Receipts:     res.Receipts,
+			Emits:        res.Emits,
+			Compactions:  res.Compactions,
+			Spawns:       spawns,
+			Returned:     res.Returned,
+			ReturnStatus: res.ReturnStatus,
 		}
 		if res.Failure != nil {
 			resp.Error = res.Failure.Error
@@ -285,8 +364,155 @@ func (s *Server) dispatch(ctx context.Context, req *Request) Response {
 			}
 		}
 		return resp
+	case "agent_complete":
+		return s.handleAgentComplete(req)
+	case "agent_reconcile":
+		return s.handleAgentReconcile(req)
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown method %q", req.Method)}
+	}
+}
+
+// handleAgentComplete finalizes a child agent on its parent session without
+// locking parent sess.mu so any concurrent a1.wait() / wait_all() call wakes
+// immediately without deadlock.
+func (s *Server) handleAgentComplete(req *Request) Response {
+	p := req.AgentComplete
+	if p == nil || p.AgentID == "" {
+		return Response{OK: false, Error: "agent_complete requires agent_complete.agent_id"}
+	}
+	parent := s.getOrCreateSession(req.Session)
+	snap, ok := parent.store.SnapshotAgent(p.AgentID)
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown agent %q in session %q", p.AgentID, req.Session)}
+	}
+
+	child := s.getOrCreateSession(snap.ChildSession)
+	ret := child.store.GetReturn()
+	salvage := child.store.SnapshotHandlesAsRecord()
+	effects := child.store.ListEffects()
+
+	status := p.Status
+	narrative := p.LastText
+	var rendered string
+	var export *val.RecordVal
+	if ret != nil {
+		status = ret.Status
+		narrative = ret.Narrative
+		rendered = ret.Rendered
+		export = ret.Export
+	} else {
+		if status == "" {
+			status = "stopped"
+		}
+		if narrative == "" && p.Error != "" {
+			narrative = p.Error
+		}
+	}
+
+	delivered := true
+	if p.Delivered != nil {
+		delivered = *p.Delivered
+	}
+	completed, alreadyNotified, err := parent.store.CompleteAgent(
+		p.AgentID,
+		status,
+		narrative,
+		rendered,
+		export,
+		salvage,
+		effects,
+		p.Transcript,
+		p.Tokens,
+		p.Error,
+		delivered,
+	)
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	_ = parent.store.Save()
+	_ = child.store.Save()
+	notif := ""
+	if !alreadyNotified {
+		notif = store.FormatAgentNotification(completed)
+	}
+	return Response{
+		OK:              true,
+		Notification:    notif,
+		AlreadyNotified: alreadyNotified,
+	}
+}
+
+// handleAgentReconcile runs on host session_start (e.g. `pi --resume`). Any
+// orphaned "running" agents from a prior exited/crashed host process are
+// finalized as "aborted" with their child L2 salvage + effect_log, and any
+// terminal agents not yet delivered to trunk's L1 are returned once and marked
+// notified.
+func (s *Server) handleAgentReconcile(req *Request) Response {
+	st, ok := s.GetExistingStore(req.Session)
+	if !ok {
+		return Response{OK: true}
+	}
+	agents := st.ListAgents()
+	var notices []string
+	dirty := false
+	for _, a := range agents {
+		if !a.IsTerminal() {
+			var salvage *val.RecordVal
+			var effects []store.EffectEntry
+			status := "aborted"
+			narrative := "aborted when the previous host session exited"
+			var rendered string
+			var export *val.RecordVal
+			if child, ok := s.GetExistingStore(a.ChildSession); ok {
+				salvage = child.SnapshotHandlesAsRecord()
+				effects = child.ListEffects()
+				if ret := child.GetReturn(); ret != nil {
+					status = ret.Status
+					narrative = ret.Narrative
+					rendered = ret.Rendered
+					export = ret.Export
+				}
+			}
+			completed, _, err := st.CompleteAgent(
+				a.ID,
+				status,
+				narrative,
+				rendered,
+				export,
+				salvage,
+				effects,
+				a.Transcript,
+				a.Tokens,
+				a.Error,
+				true,
+			)
+			if err == nil {
+				notices = append(notices, store.FormatAgentNotification(completed))
+				dirty = true
+			}
+			continue
+		}
+		if !a.Notified {
+			if a.Salvage == nil {
+				if child, ok := s.GetExistingStore(a.ChildSession); ok {
+					a.Salvage = child.SnapshotHandlesAsRecord()
+					if len(a.EffectsCommitted) == 0 {
+						a.EffectsCommitted = child.ListEffects()
+					}
+				}
+			}
+			st.MarkAgentNotified(a.ID)
+			notices = append(notices, store.FormatAgentNotification(a))
+			dirty = true
+		}
+	}
+	if dirty {
+		_ = st.Save()
+	}
+	return Response{
+		OK:           true,
+		Notification: strings.Join(notices, "\n\n"),
 	}
 }
 

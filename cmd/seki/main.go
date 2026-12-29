@@ -34,6 +34,8 @@ func main() {
 		runDaemon(args)
 	case "eval":
 		runEval(args)
+	case "ping":
+		runPing(args)
 	case "sessions":
 		runSessions(args)
 	case "stop":
@@ -191,4 +193,16 @@ func runStop(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println("seki daemon stopped")
+}
+
+func runPing(args []string) {
+	fs := flag.NewFlagSet("ping", flag.ExitOnError)
+	sock := fs.String("sock", daemon.DefaultSockPath(), "unix socket path")
+	_ = fs.Parse(args)
+
+	if err := daemon.EnsureRunning(*sock); err != nil {
+		fmt.Fprintf(os.Stderr, "seki ping: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(*sock)
 }

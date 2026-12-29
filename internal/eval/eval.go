@@ -73,22 +73,40 @@ type EmitOutput struct {
 
 // CellResult is the L1 output returned to the model after evaluating a cell.
 type CellResult struct {
-	Turn        int
-	Receipts    []string
-	Emits       []EmitOutput
-	Compactions []store.CompactionRecord
-	Failure     *FailureReceipt
+	Turn         int
+	Receipts     []string
+	Emits        []EmitOutput
+	Compactions  []store.CompactionRecord
+	Spawns       []store.SpawnRequest
+	Returned     bool
+	ReturnStatus string
+	Failure      *FailureReceipt
+}
+
+// SessionProvider allows the evaluator to create and persist isolated child
+// L2 SessionStores for fork/creature/recall without depending on daemon.
+type SessionProvider interface {
+	GetOrCreateChildStore(childSessionID string) *store.SessionStore
+	GetExistingStore(sessionID string) (*store.SessionStore, bool)
+	SaveStore(st *store.SessionStore) error
 }
 
 // Evaluator executes parsed cells against a SessionStore and Runner.
 type Evaluator struct {
-	Store       *store.SessionStore
-	Runner      *exec.Runner
-	currentCwd  string
-	env         []map[string]val.Value
-	whereRow    map[string]val.Value // active row fields during shorthand `where`
-	recipeDepth int
-	cellComp    []store.CompactionRecord
+	Store            *store.SessionStore
+	Runner           *exec.Runner
+	Sessions         SessionProvider
+	OnSpawn          func(store.SpawnRequest) // optional hook for streaming mid-cell spawns to host
+	localChildren    map[string]*store.SessionStore // fallback when Sessions is nil (unit tests)
+	currentCwd       string
+	currentBindName  string
+	env              []map[string]val.Value
+	whereRow         map[string]val.Value // active row fields during shorthand `where`
+	recipeDepth      int
+	cellComp         []store.CompactionRecord
+	cellSpawns       []store.SpawnRequest
+	cellReturned     bool
+	cellReturnStatus string
 }
 
 const maxRecipeDepth = 32
@@ -147,6 +165,9 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *CellResult {
 	ev.currentCwd = cwd
 	ev.cellComp = nil
+	ev.cellSpawns = nil
+	ev.cellReturned = false
+	ev.cellReturnStatus = ""
 	turn := ev.Store.NextTurn()
 	res := &CellResult{Turn: turn}
 
@@ -212,7 +233,9 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 			expr = s.Expr
 		}
 
+		ev.currentBindName = bindName
 		v, exitVal, effect, emitted, stepEffects, err := ev.evalExpr(ctx, turn, step, expr)
+		ev.currentBindName = ""
 		committedEffects = append(committedEffects, stepEffects...)
 		if err != nil {
 			errMsg := err.Error()
@@ -249,6 +272,11 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 			}
 		}
 
+		if ev.cellReturned {
+			res.Receipts = append(res.Receipts, fmt.Sprintf("return_parent: %s | exit=0 | %s | %s", ev.cellReturnStatus, val.FormatDuration(time.Since(start)), val.EffectReadonly))
+			break
+		}
+
 		dur := time.Since(start)
 		entry, err := ev.Store.Bind(bindName, v, exitVal, dur, effect)
 		if err != nil {
@@ -261,11 +289,17 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
 			return res
 		}
+		if av, ok := v.(*val.AgentVal); ok && entry.Name != "" {
+			ev.Store.SetAgentHandleName(av.ID, entry.Name)
+		}
 		salvaged[entry.Name] = entry.Value.Summary()
 		res.Receipts = append(res.Receipts, val.FormatReceipt(entry.Name, entry.Value, entry.Exit, entry.Duration, entry.Effect))
 	}
 
 	res.Compactions = append([]store.CompactionRecord(nil), ev.cellComp...)
+	res.Spawns = append([]store.SpawnRequest(nil), ev.cellSpawns...)
+	res.Returned = ev.cellReturned
+	res.ReturnStatus = ev.cellReturnStatus
 	ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), "")
 	return res
 }
@@ -560,6 +594,10 @@ func (ev *Evaluator) evalExprWithEffect(ctx context.Context, turn, step int, exp
 				return val.NewLinesFromSlice(lv.Stderr), nil, val.EffectReadonly, nil, effs, nil
 			}
 		}
+		if av, ok := obj.(*val.AgentVal); ok {
+			v, err := ev.evalAgentField(av, e.Field)
+			return v, nil, val.EffectReadonly, nil, effs, err
+		}
 		if rec, ok := obj.(*val.RecordVal); ok {
 			v, exists := rec.Fields[e.Field]
 			if !exists {
@@ -806,6 +844,22 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			})
 			return out, nil, val.EffectReadonly, nil, effs, nil
 		case "wait_all":
+			if isAgentWaitArgs(pos) {
+				ids, err := extractAgentIDs("wait_all", pos)
+				if err != nil {
+					return nil, nil, val.EffectReadonly, nil, effs, err
+				}
+				timeout := 5 * time.Minute
+				if tv, ok := kw["timeout"]; ok {
+					d, err := parseDurationVal(tv)
+					if err != nil {
+						return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_all timeout %q", val.ScalarString(tv))
+					}
+					timeout = d
+				}
+				tbl, err := ev.waitAgentsAll(ctx, ids, timeout)
+				return tbl, nil, val.EffectReadonly, nil, effs, err
+			}
 			ids, err := extractJobIDs("wait_all", pos)
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, err
@@ -821,6 +875,22 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			tbl, err := ev.Runner.JobWaitAll(ctx, ids, timeout)
 			return tbl, nil, val.EffectReadonly, nil, effs, err
 		case "wait_any":
+			if isAgentWaitArgs(pos) {
+				ids, err := extractAgentIDs("wait_any", pos)
+				if err != nil {
+					return nil, nil, val.EffectReadonly, nil, effs, err
+				}
+				timeout := 5 * time.Minute
+				if tv, ok := kw["timeout"]; ok {
+					d, err := parseDurationVal(tv)
+					if err != nil {
+						return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_any timeout %q", val.ScalarString(tv))
+					}
+					timeout = d
+				}
+				rec, err := ev.waitAgentsAny(ctx, ids, timeout)
+				return rec, nil, val.EffectReadonly, nil, effs, err
+			}
 			ids, err := extractJobIDs("wait_any", pos)
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, err
@@ -839,6 +909,24 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			rec, err := ev.Runner.JobWaitAny(ctx, ids, pattern, timeout)
 			return rec, nil, val.EffectReadonly, nil, effs, err
+		case "fork":
+			v, err := ev.evalFork(pos, kw)
+			return v, nil, val.EffectReadonly, nil, effs, err
+		case "creature":
+			v, err := ev.evalCreature(pos, kw)
+			return v, nil, val.EffectReadonly, nil, effs, err
+		case "recall":
+			v, err := ev.evalRecall(pos, kw)
+			return v, nil, val.EffectReadonly, nil, effs, err
+		case "return_parent":
+			v, err := ev.evalReturnParent(pos, kw, "")
+			return v, nil, val.EffectReadonly, nil, effs, err
+		case "bail":
+			v, err := ev.evalBail(pos, kw)
+			return v, nil, val.EffectReadonly, nil, effs, err
+		case "preview":
+			v, err := ev.evalPreview(pos, kw)
+			return v, nil, val.EffectReadonly, nil, effs, err
 		case "merge":
 			ids, err := extractJobIDs("merge", pos)
 			if err != nil {
@@ -959,6 +1047,8 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			return ev.evalTargetMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs, effectOverride)
 		case *val.RunningHandleVal:
 			return ev.evalJobMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs)
+		case *val.AgentVal:
+			return ev.evalAgentMethod(ctx, recv, fe.Field, pos, kw, effs)
 		default:
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("%s has no method %q", recv.Kind(), fe.Field)
 		}
@@ -1765,7 +1855,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			}
 			for i := sp.lo; i <= sp.hi; i++ {
 				if numbered {
-					out = append(out, fmt.Sprintf("%d: %s", i+1, lines.Lines[i]))
+					out = append(out, fmt.Sprintf("%d: %s", base+i, lines.Lines[i]))
 				} else {
 					out = append(out, lines.Lines[i])
 				}

@@ -24,12 +24,18 @@ func (d *Diagnostic) Error() string {
 }
 
 var builtinFuncs = map[string]val.Kind{
-	"ssh":      val.KindTarget,
-	"fail":     val.KindNull,
-	"compact":  val.KindRecord,
-	"wait_all": val.KindTable,
-	"wait_any": val.KindRecord,
-	"merge":    val.KindLines,
+	"ssh":           val.KindTarget,
+	"fail":          val.KindNull,
+	"compact":       val.KindRecord,
+	"wait_all":      val.KindTable,
+	"wait_any":      val.KindRecord,
+	"merge":         val.KindLines,
+	"fork":          val.KindAgent,
+	"creature":      val.KindAgent,
+	"recall":        val.KindAgent,
+	"return_parent": val.KindRecord,
+	"bail":          val.KindRecord,
+	"preview":       val.KindString,
 }
 
 var reservedRoots = map[string]bool{
@@ -65,6 +71,22 @@ var jobMethods = map[string]val.Kind{
 	"wait_for": val.KindRecord,
 	"inspect":  val.KindRecord,
 	"kill":     val.KindExit,
+}
+
+var agentMethods = map[string]val.Kind{
+	"status": val.KindRecord,
+	"wait":   val.KindRecord,
+}
+
+var agentFields = map[string]val.Kind{
+	"id":         val.KindString,
+	"kind":       val.KindString,
+	"export":     val.KindRecord,
+	"salvage":    val.KindRecord,
+	"narrative":  val.KindString,
+	"rendered":   val.KindString,
+	"transcript": val.KindString,
+	"effects":    val.KindTable,
 }
 
 var l3Methods = map[string]val.Kind{
@@ -122,17 +144,20 @@ var pipeVerbHints = map[string]string{
 }
 
 var builtinHints = map[string]string{
-	"print":   "expr | emit",
-	"show":    "expr | emit",
-	"emit":    "expr | emit",
-	"peek":    "expr | peek 5",
-	"handles": "l2.handles()",
-	"effects": "l2.effects()",
-	"bash":    "local.exec(...)",
-	"sh":      "local.exec(...)",
-	"cmd":     "local.exec(...)",
-	"race":    "wait_any",
-	"join":    "wait_all",
+	"print":    "expr | emit",
+	"show":     "expr | emit",
+	"emit":     "expr | emit",
+	"peek":     "expr | peek 5",
+	"handles":  "l2.handles()",
+	"effects":  "l2.effects()",
+	"bash":     "local.exec(...)",
+	"sh":       "local.exec(...)",
+	"cmd":      "local.exec(...)",
+	"race":     "wait_any",
+	"join":     "wait_all",
+	"spawn":    "creature(...) or fork(...)",
+	"subagent": "creature(...) or fork(...)",
+	"return":   "return_parent(...)",
 }
 
 // Check runs sub-second static validation over a parsed cell against the
@@ -362,6 +387,19 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 				Message: fmt.Sprintf("unknown RunningHandle method %q; valid methods: status, tail, wait, wait_for, inspect, kill", e.Field),
 			}
 		}
+		if objKind == val.KindAgent {
+			if ret, ok := agentMethods[e.Field]; ok {
+				return ret, nil
+			}
+			if ret, ok := agentFields[e.Field]; ok {
+				return ret, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown Agent field/method %q; valid: status(), wait(), id, kind, export, salvage, narrative, rendered, transcript, effects", e.Field),
+			}
+		}
 		if objKind == val.KindLines {
 			if e.Field == "stdout" || e.Field == "stderr" {
 				return val.KindLines, nil
@@ -544,7 +582,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    call.Span,
-					Message: fmt.Sprintf("%s() requires a List of RunningHandles (or variadic job handles)", callee.Name),
+					Message: fmt.Sprintf("%s() requires a List of RunningHandles/Agents (or variadic handles)", callee.Name),
 				}
 			}
 			for _, a := range call.Args {
@@ -553,6 +591,16 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 						return "", err
 					}
 				}
+			}
+		}
+		if callee.Name == "fork" || callee.Name == "creature" || callee.Name == "recall" {
+			if err := checkSubAgentCall(step, callee.Name, call); err != nil {
+				return "", err
+			}
+		}
+		if callee.Name == "return_parent" || callee.Name == "bail" || callee.Name == "preview" {
+			if err := checkReturnCall(step, callee.Name, call); err != nil {
+				return "", err
 			}
 		}
 		return retKind, nil
@@ -895,4 +943,95 @@ func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind
 
 func validVerbList() string {
 	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "count_by", "grep", "sort", "json", "jsonl", "csv", "tsv", "lines", "unique", "reverse", "emit", "peek"}, ", ")
+}
+
+func checkSubAgentCall(step int, fn string, call *lang.CallExpr) error {
+	allowed := map[string]bool{}
+	switch fn {
+	case "fork":
+		allowed = map[string]bool{"goal": true, "inputs": true, "timeout": true, "max_tokens": true}
+	case "creature":
+		allowed = map[string]bool{"goal": true, "model": true, "prompt": true, "inputs": true, "timeout": true, "max_tokens": true}
+	case "recall":
+		allowed = map[string]bool{"message": true, "model": true, "inputs": true, "timeout": true, "max_tokens": true}
+	}
+	if len(call.Args) == 0 {
+		return &Diagnostic{
+			Step:    step,
+			Span:    call.Span,
+			Message: fmt.Sprintf("%s() requires arguments (run `seki guide` for syntax)", fn),
+		}
+	}
+	for _, a := range call.Args {
+		if a.Name == "" {
+			continue
+		}
+		if !allowed[a.Name] {
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: fmt.Sprintf("unknown keyword argument %q on %s()", a.Name, fn),
+			}
+		}
+		if a.Name == "timeout" {
+			if err := checkDurationArg(step, a); err != nil {
+				return err
+			}
+		}
+		if a.Name == "max_tokens" {
+			if lit, ok := a.Value.(*lang.IntLit); ok && lit.Value < 0 {
+				return &Diagnostic{
+					Step:    step,
+					Span:    a.Span,
+					Message: fmt.Sprintf("%s max_tokens= must be non-negative", fn),
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkReturnCall(step int, fn string, call *lang.CallExpr) error {
+	allowed := map[string]bool{}
+	switch fn {
+	case "return_parent":
+		allowed = map[string]bool{"narrative": true, "export": true, "status": true, "template": true, "bind": true}
+	case "bail":
+		allowed = map[string]bool{"reason": true, "narrative": true, "export": true}
+	case "preview":
+		allowed = map[string]bool{"template": true, "bind": true}
+	}
+	if len(call.Args) == 0 {
+		return &Diagnostic{
+			Step:    step,
+			Span:    call.Span,
+			Message: fmt.Sprintf("%s() requires at least one argument", fn),
+		}
+	}
+	for _, a := range call.Args {
+		if a.Name == "" {
+			continue
+		}
+		if !allowed[a.Name] {
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: fmt.Sprintf("unknown keyword argument %q on %s()", a.Name, fn),
+			}
+		}
+		if fn == "return_parent" && a.Name == "status" {
+			if s, ok := a.Value.(*lang.StringLit); ok {
+				switch s.Value {
+				case "completed", "ok", "bailed", "blocked", "needs_input":
+				default:
+					return &Diagnostic{
+						Step:    step,
+						Span:    a.Span,
+						Message: fmt.Sprintf("invalid return_parent status=%q; use \"completed\", \"bailed\", \"blocked\", or \"needs_input\"", s.Value),
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

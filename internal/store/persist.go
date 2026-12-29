@@ -33,15 +33,46 @@ func SafeSessionDirName(id string) string {
 }
 
 type sessionSnapshot struct {
-	Version     int                `json:"version"`
-	ID          string             `json:"id"`
-	UpdatedAt   time.Time          `json:"updated_at"`
-	NextAutoID  int                `json:"next_auto_id"`
-	Handles     []persistedHandle  `json:"handles"`
-	Recipes     []persistedRecipe  `json:"recipes,omitempty"`
-	Effects     []EffectEntry      `json:"effects,omitempty"`
-	Turns       []TurnRecord       `json:"turns,omitempty"`
-	Compactions []CompactionRecord `json:"compactions,omitempty"`
+	Version       int                `json:"version"`
+	ID            string             `json:"id"`
+	UpdatedAt     time.Time          `json:"updated_at"`
+	NextAutoID    int                `json:"next_auto_id"`
+	IsSubAgent    bool               `json:"is_sub_agent,omitempty"`
+	ParentSession string             `json:"parent_session,omitempty"`
+	AgentID       string             `json:"agent_id,omitempty"`
+	NextAgentID   int                `json:"next_agent_id,omitempty"`
+	Handles       []persistedHandle  `json:"handles"`
+	Recipes       []persistedRecipe  `json:"recipes,omitempty"`
+	Effects       []EffectEntry      `json:"effects,omitempty"`
+	Turns         []TurnRecord       `json:"turns,omitempty"`
+	Compactions   []CompactionRecord `json:"compactions,omitempty"`
+	Agents        []persistedAgent   `json:"agents,omitempty"`
+}
+
+type persistedAgent struct {
+	ID               string        `json:"id"`
+	HandleName       string        `json:"handle_name,omitempty"`
+	Kind             string        `json:"kind"`
+	OriginKind       string        `json:"origin_kind,omitempty"`
+	ChildSession     string        `json:"child_session"`
+	ParentAgent      string        `json:"parent_agent,omitempty"`
+	Goal             string        `json:"goal"`
+	Model            string        `json:"model,omitempty"`
+	Prompt           string        `json:"prompt,omitempty"`
+	TimeoutMs        int64         `json:"timeout_ms,omitempty"`
+	MaxTokens        int64         `json:"max_tokens,omitempty"`
+	Status           string        `json:"status"`
+	Narrative        string        `json:"narrative,omitempty"`
+	Rendered         string        `json:"rendered,omitempty"`
+	Export           *encodedValue `json:"export,omitempty"`
+	Salvage          *encodedValue `json:"salvage,omitempty"`
+	EffectsCommitted []EffectEntry `json:"effects_committed,omitempty"`
+	Transcript       string        `json:"transcript,omitempty"`
+	Tokens           int64         `json:"tokens,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	Notified         bool          `json:"notified,omitempty"`
+	StartedAt        time.Time     `json:"started_at"`
+	FinishedAt       time.Time     `json:"finished_at,omitempty"`
 }
 
 type persistedHandle struct {
@@ -91,11 +122,18 @@ type encodedValue struct {
 	Fields     map[string]encodedValue   `json:"fields,omitempty"`
 	RawJson    string                    `json:"raw_json,omitempty"`
 	Exit       *persistedExit            `json:"exit,omitempty"`
-	JobID      string                    `json:"job_id,omitempty"`
-	JobCmd     string                    `json:"job_cmd,omitempty"`
-	JobTarget  string                    `json:"job_target,omitempty"`
-	JobStatus  string                    `json:"job_status,omitempty"`
-	Hops       []val.TargetHop           `json:"hops,omitempty"`
+	JobID           string                    `json:"job_id,omitempty"`
+	JobCmd          string                    `json:"job_cmd,omitempty"`
+	JobTarget       string                    `json:"job_target,omitempty"`
+	JobStatus       string                    `json:"job_status,omitempty"`
+	AgentID         string                    `json:"agent_id,omitempty"`
+	AgentKind       string                    `json:"agent_kind,omitempty"`
+	ChildSession    string                    `json:"child_session,omitempty"`
+	AgentGoal       string                    `json:"agent_goal,omitempty"`
+	AgentModel      string                    `json:"agent_model,omitempty"`
+	ParentAgent     string                    `json:"parent_agent,omitempty"`
+	AgentTranscript string                    `json:"agent_transcript,omitempty"`
+	Hops            []val.TargetHop           `json:"hops,omitempty"`
 	WorkDir    string                    `json:"work_dir,omitempty"`
 	Str        string                    `json:"str,omitempty"`
 	Int        int64                     `json:"int,omitempty"`
@@ -129,6 +167,10 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 		return nil, fmt.Errorf("corrupt session snapshot %s: %w", snapPath, err)
 	}
 	st.nextAutoID = snap.NextAutoID
+	st.IsSubAgent = snap.IsSubAgent
+	st.ParentSession = snap.ParentSession
+	st.AgentID = snap.AgentID
+	st.nextAgentID = snap.NextAgentID
 	st.effects = append([]EffectEntry(nil), snap.Effects...)
 	st.turns = append([]TurnRecord(nil), snap.Turns...)
 	st.compactions = append([]CompactionRecord(nil), snap.Compactions...)
@@ -181,6 +223,59 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 		st.recipeOrder = append(st.recipeOrder, pr.Name)
 	}
 
+	for _, pa := range snap.Agents {
+		status := pa.Status
+		notified := pa.Notified
+		if status == "running" {
+			status = "aborted"
+			notified = false
+		}
+		var expRec, salvRec *val.RecordVal
+		if pa.Export != nil {
+			if dv, err := decodeValue(*pa.Export, blobsDir); err == nil {
+				if rv, ok := dv.(*val.RecordVal); ok {
+					expRec = rv
+				}
+			}
+		}
+		if pa.Salvage != nil {
+			if dv, err := decodeValue(*pa.Salvage, blobsDir); err == nil {
+				if rv, ok := dv.(*val.RecordVal); ok {
+					salvRec = rv
+				}
+			}
+		}
+		doneCh := make(chan struct{})
+		close(doneCh)
+		st.agents[pa.ID] = &AgentRecord{
+			ID:               pa.ID,
+			HandleName:       pa.HandleName,
+			Kind:             pa.Kind,
+			OriginKind:       pa.OriginKind,
+			ChildSession:     pa.ChildSession,
+			ParentAgent:      pa.ParentAgent,
+			Goal:             pa.Goal,
+			Model:            pa.Model,
+			Prompt:           pa.Prompt,
+			TimeoutMs:        pa.TimeoutMs,
+			MaxTokens:        pa.MaxTokens,
+			Status:           status,
+			Narrative:        pa.Narrative,
+			Rendered:         pa.Rendered,
+			Export:           expRec,
+			Salvage:          salvRec,
+			EffectsCommitted: append([]EffectEntry(nil), pa.EffectsCommitted...),
+			Transcript:       pa.Transcript,
+			Tokens:           pa.Tokens,
+			Error:            pa.Error,
+			Notified:         notified,
+			StartedAt:        pa.StartedAt,
+			FinishedAt:       pa.FinishedAt,
+			done:             doneCh,
+		}
+		st.agentOrder = append(st.agentOrder, pa.ID)
+	}
+
 	return st, nil
 }
 
@@ -197,15 +292,20 @@ func (s *SessionStore) Save() error {
 	blobsDir := filepath.Join(s.dir, "blobs")
 
 	snap := sessionSnapshot{
-		Version:     1,
-		ID:          s.ID,
-		UpdatedAt:   time.Now().UTC(),
-		NextAutoID:  s.nextAutoID,
-		Handles:     make([]persistedHandle, 0, len(s.handleOrder)),
-		Recipes:     make([]persistedRecipe, 0, len(s.recipeOrder)),
-		Effects:     s.effects,
-		Turns:       s.turns,
-		Compactions: s.compactions,
+		Version:       1,
+		ID:            s.ID,
+		UpdatedAt:     time.Now().UTC(),
+		NextAutoID:    s.nextAutoID,
+		IsSubAgent:    s.IsSubAgent,
+		ParentSession: s.ParentSession,
+		AgentID:       s.AgentID,
+		NextAgentID:   s.nextAgentID,
+		Handles:       make([]persistedHandle, 0, len(s.handleOrder)),
+		Recipes:       make([]persistedRecipe, 0, len(s.recipeOrder)),
+		Effects:       s.effects,
+		Turns:         s.turns,
+		Compactions:   s.compactions,
+		Agents:        make([]persistedAgent, 0, len(s.agentOrder)),
 	}
 
 	for _, name := range s.handleOrder {
@@ -242,6 +342,46 @@ func (s *SessionStore) Save() error {
 			Name:      r.Name,
 			Source:    r.Source,
 			CreatedAt: r.CreatedAt,
+		})
+	}
+
+	for _, id := range s.agentOrder {
+		a := s.agents[id]
+		var expEnc, salvEnc *encodedValue
+		if a.Export != nil {
+			if ev, _, err := encodeValue(a.Export, "", 0, ""); err == nil {
+				expEnc = &ev
+			}
+		}
+		if a.Salvage != nil {
+			if ev, _, err := encodeValue(a.Salvage, "", 0, ""); err == nil {
+				salvEnc = &ev
+			}
+		}
+		snap.Agents = append(snap.Agents, persistedAgent{
+			ID:               a.ID,
+			HandleName:       a.HandleName,
+			Kind:             a.Kind,
+			OriginKind:       a.OriginKind,
+			ChildSession:     a.ChildSession,
+			ParentAgent:      a.ParentAgent,
+			Goal:             a.Goal,
+			Model:            a.Model,
+			Prompt:           a.Prompt,
+			TimeoutMs:        a.TimeoutMs,
+			MaxTokens:        a.MaxTokens,
+			Status:           a.Status,
+			Narrative:        a.Narrative,
+			Rendered:         a.Rendered,
+			Export:           expEnc,
+			Salvage:          salvEnc,
+			EffectsCommitted: a.EffectsCommitted,
+			Transcript:       a.Transcript,
+			Tokens:           a.Tokens,
+			Error:            a.Error,
+			Notified:         a.Notified,
+			StartedAt:        a.StartedAt,
+			FinishedAt:       a.FinishedAt,
 		})
 	}
 
@@ -382,6 +522,18 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 			JobStatus: x.Status,
 		}, "", nil
 
+	case *val.AgentVal:
+		return encodedValue{
+			Kind:            val.KindAgent,
+			AgentID:         x.ID,
+			AgentKind:       x.KindName,
+			ChildSession:    x.ChildSession,
+			AgentGoal:       x.Goal,
+			AgentModel:      x.Model,
+			ParentAgent:     x.ParentAgent,
+			AgentTranscript: x.Transcript,
+		}, "", nil
+
 	case *val.TargetVal:
 		return encodedValue{Kind: val.KindTarget, Hops: x.Hops, WorkDir: x.WorkDir}, "", nil
 
@@ -506,6 +658,17 @@ func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
 			Cmd:        ev.JobCmd,
 			TargetDesc: ev.JobTarget,
 			Status:     status,
+		}, nil
+
+	case val.KindAgent:
+		return &val.AgentVal{
+			ID:           ev.AgentID,
+			KindName:     ev.AgentKind,
+			ChildSession: ev.ChildSession,
+			Goal:         ev.AgentGoal,
+			Model:        ev.AgentModel,
+			ParentAgent:  ev.ParentAgent,
+			Transcript:   ev.AgentTranscript,
 		}, nil
 
 	case val.KindTarget:

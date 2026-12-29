@@ -23,6 +23,7 @@ const (
 	KindJson          Kind = "Json"
 	KindExit          Kind = "Exit"
 	KindRunningHandle Kind = "RunningHandle"
+	KindAgent         Kind = "Agent"
 	KindTarget        Kind = "Target"
 	KindString        Kind = "String"
 	KindInt           Kind = "Int"
@@ -399,6 +400,29 @@ func (r *RunningHandleVal) Summary() string {
 }
 func (r *RunningHandleVal) Project() []byte { return []byte(r.Summary()) }
 func (*RunningHandleVal) isValue()          {}
+
+// AgentVal is an immutable L2 handle referring to an asynchronous sub-agent run
+// (fork, creature, or recall). Each recall spawns a fresh AgentVal with its own
+// ID and persisted transcript while preserving full L1+L2 continuity.
+type AgentVal struct {
+	ID           string
+	KindName     string // "fork", "creature", "recall"
+	ChildSession string
+	Goal         string
+	Model        string
+	ParentAgent  string
+	Transcript   string
+}
+
+func (a *AgentVal) Kind() Kind { return KindAgent }
+func (a *AgentVal) Summary() string {
+	if a.Model != "" {
+		return fmt.Sprintf("Agent(%s, %s, model=%s)", a.ID, a.KindName, a.Model)
+	}
+	return fmt.Sprintf("Agent(%s, %s)", a.ID, a.KindName)
+}
+func (a *AgentVal) Project() []byte { return []byte(a.Summary()) }
+func (*AgentVal) isValue()          {}
 
 // TargetHop represents one composable execution boundary (local, ssh, ct, docker).
 type TargetHop struct {

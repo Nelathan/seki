@@ -65,19 +65,26 @@ type CompactionRecord struct {
 // SessionStore holds a single session's immutable L2 handles, append-only
 // effect_log, and append-only L3 cold history.
 type SessionStore struct {
-	mu          sync.RWMutex
-	ID          string
-	dir         string
-	spillBytes  int
-	spillRefs   map[string]string
-	handles     map[string]*HandleEntry
-	handleOrder []string
-	recipes     map[string]*RecipeEntry
-	recipeOrder []string
-	nextAutoID  int
-	effects     []EffectEntry
-	turns       []TurnRecord
-	compactions []CompactionRecord
+	mu            sync.RWMutex
+	ID            string
+	dir           string
+	spillBytes    int
+	spillRefs     map[string]string
+	handles       map[string]*HandleEntry
+	handleOrder   []string
+	recipes       map[string]*RecipeEntry
+	recipeOrder   []string
+	nextAutoID    int
+	effects       []EffectEntry
+	turns         []TurnRecord
+	compactions   []CompactionRecord
+	IsSubAgent    bool
+	ParentSession string
+	AgentID       string
+	nextAgentID   int
+	agents        map[string]*AgentRecord
+	agentOrder    []string
+	returnPayload *ReturnPayload
 }
 
 func NewSessionStore(id string) *SessionStore {
@@ -86,6 +93,7 @@ func NewSessionStore(id string) *SessionStore {
 		spillRefs: make(map[string]string),
 		handles:   make(map[string]*HandleEntry),
 		recipes:   make(map[string]*RecipeEntry),
+		agents:    make(map[string]*AgentRecord),
 	}
 }
 
