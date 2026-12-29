@@ -21,6 +21,13 @@ import (
 	"github.com/Nelathan/seki/internal/val"
 )
 
+type streamChunk struct {
+	ts     time.Time
+	seq    uint64
+	stream string
+	text   string
+}
+
 // Job represents a live or finished background process owned by the daemon.
 type Job struct {
 	mu         sync.RWMutex
@@ -34,6 +41,7 @@ type Job struct {
 	buf        bytes.Buffer
 	stdoutBuf  bytes.Buffer
 	stderrBuf  bytes.Buffer
+	chunks     []streamChunk
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	done       chan struct{}
@@ -41,6 +49,7 @@ type Job struct {
 }
 
 func (j *Job) appendOutput(stream string, p []byte) {
+	now := time.Now().UTC()
 	j.mu.Lock()
 	j.buf.Write(p)
 	if stream == "stderr" {
@@ -48,6 +57,12 @@ func (j *Job) appendOutput(stream string, p []byte) {
 	} else {
 		j.stdoutBuf.Write(p)
 	}
+	j.chunks = append(j.chunks, streamChunk{
+		ts:     now,
+		seq:    uint64(len(j.chunks)),
+		stream: stream,
+		text:   string(p),
+	})
 	if j.notifyCh != nil {
 		close(j.notifyCh)
 		j.notifyCh = make(chan struct{})
@@ -522,6 +537,301 @@ func (r *Runner) JobKill(id string) (*val.ExitVal, error) {
 	}
 	_, code, dur, _ := job.snapshot()
 	return &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectIrreversible}, nil
+}
+
+// JobWaitAll waits concurrently for all listed jobs to finish or until timeout
+// elapses, returning a Table(id, status, exit_code, duration, bytes, tail).
+func (r *Runner) JobWaitAll(ctx context.Context, ids []string, timeout time.Duration) (*val.TableVal, error) {
+	jobs := make([]*Job, len(ids))
+	for i, id := range ids {
+		j, err := r.getJob(id)
+		if err != nil {
+			return nil, err
+		}
+		jobs[i] = j
+	}
+
+	allDone := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(len(jobs))
+		for _, j := range jobs {
+			j := j
+			go func() {
+				defer wg.Done()
+				<-j.done
+			}()
+		}
+		wg.Wait()
+		close(allDone)
+	}()
+
+	var timerCh <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timerCh = t.C
+	}
+
+	select {
+	case <-allDone:
+	case <-timerCh:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("interrupted while waiting for %d job(s)", len(ids))
+	}
+
+	cols := []string{"id", "status", "exit_code", "duration", "bytes", "tail"}
+	rows := make([]map[string]val.Value, 0, len(jobs))
+	for _, j := range jobs {
+		status, code, dur, out := j.snapshot()
+		lastLine := ""
+		if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) > 0 && lines[len(lines)-1] != "" {
+			lastLine = lines[len(lines)-1]
+			if len(lastLine) > 120 {
+				lastLine = lastLine[:120] + "..."
+			}
+		}
+		rows = append(rows, map[string]val.Value{
+			"id":        &val.StringVal{V: j.ID},
+			"status":    &val.StringVal{V: status},
+			"exit_code": &val.IntVal{V: int64(code)},
+			"duration":  &val.StringVal{V: val.FormatDuration(dur)},
+			"bytes":     &val.IntVal{V: int64(len(out))},
+			"tail":      &val.StringVal{V: lastLine},
+		})
+	}
+	return &val.TableVal{Columns: cols, Rows: rows}, nil
+}
+
+// JobWaitAny races N jobs and returns as soon as the first job matches pattern
+// (or finishes if pattern is empty), or when timeout elapses.
+func (r *Runner) JobWaitAny(ctx context.Context, ids []string, pattern string, timeout time.Duration) (*val.RecordVal, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("wait_any requires at least one RunningHandle")
+	}
+	jobs := make([]*Job, len(ids))
+	for i, id := range ids {
+		j, err := r.getJob(id)
+		if err != nil {
+			return nil, err
+		}
+		jobs[i] = j
+	}
+	var re *regexp.Regexp
+	if pattern != "" {
+		var err error
+		re, err = regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("wait_any invalid regex %q: %v", pattern, err)
+		}
+	}
+
+	makeRec := func(id string, matched, timedOut bool, status, line string, code int, dur time.Duration) *val.RecordVal {
+		return val.NewRecord(
+			[]string{"id", "matched", "status", "line", "exit_code", "duration", "timed_out"},
+			map[string]val.Value{
+				"id":        &val.StringVal{V: id},
+				"matched":   &val.BoolVal{V: matched},
+				"status":    &val.StringVal{V: status},
+				"line":      &val.StringVal{V: line},
+				"exit_code": &val.IntVal{V: int64(code)},
+				"duration":  &val.StringVal{V: val.FormatDuration(dur)},
+				"timed_out": &val.BoolVal{V: timedOut},
+			},
+		)
+	}
+
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	winCh := make(chan *val.RecordVal, len(jobs))
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		j := j
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if re == nil {
+				select {
+				case <-j.done:
+					status, code, dur, out := j.snapshot()
+					lastLine := ""
+					if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) > 0 {
+						lastLine = lines[len(lines)-1]
+					}
+					select {
+					case winCh <- makeRec(j.ID, true, false, status, lastLine, code, dur):
+					default:
+					}
+				case <-raceCtx.Done():
+				}
+				return
+			}
+			for {
+				status, code, dur, out, notify := j.outputAndNotify()
+				for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+					if l != "" && re.MatchString(l) {
+						select {
+						case winCh <- makeRec(j.ID, true, false, status, l, code, dur):
+						default:
+						}
+						return
+					}
+				}
+				select {
+				case <-j.done:
+					status, code, dur, out = j.snapshot()
+					for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+						if l != "" && re.MatchString(l) {
+							select {
+							case winCh <- makeRec(j.ID, true, false, status, l, code, dur):
+							default:
+							}
+							return
+						}
+					}
+					return
+				default:
+				}
+				select {
+				case <-notify:
+				case <-j.done:
+				case <-raceCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	allExhausted := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allExhausted)
+	}()
+
+	var timerCh <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timerCh = t.C
+	}
+
+	select {
+	case rec := <-winCh:
+		cancelRace()
+		return rec, nil
+	case <-allExhausted:
+		select {
+		case rec := <-winCh:
+			return rec, nil
+		default:
+			return makeRec("", false, false, "exited", "", 0, 0), nil
+		}
+	case <-timerCh:
+		cancelRace()
+		return makeRec("", false, true, "running", "", 0, timeout), nil
+	case <-ctx.Done():
+		cancelRace()
+		return nil, fmt.Errorf("interrupted while waiting on %d job(s)", len(ids))
+	}
+}
+
+// JobMerge returns a chronologically interleaved, job-tagged Lines snapshot
+// across N jobs (`[j1] ...` / `[j2:err] ...`).
+func (r *Runner) JobMerge(ids []string, tailN int, stream string) (*val.LinesVal, error) {
+	switch stream {
+	case "", "all", "combined", "stdout", "stderr":
+	default:
+		return nil, fmt.Errorf("invalid merge stream=%q; use \"all\", \"stdout\", or \"stderr\"", stream)
+	}
+
+	type mergedLine struct {
+		ts   time.Time
+		seq  uint64
+		text string
+	}
+	var all []mergedLine
+	for _, id := range ids {
+		j, err := r.getJob(id)
+		if err != nil {
+			return nil, err
+		}
+		j.mu.RLock()
+		chunks := append([]streamChunk(nil), j.chunks...)
+		j.mu.RUnlock()
+
+		var pendingOut, pendingErr string
+		var tsOut, tsErr time.Time
+		var seqOut, seqErr uint64
+
+		flush := func(stName, line string, ts time.Time, seq uint64) {
+			if stream == "stdout" && stName != "stdout" {
+				return
+			}
+			if stream == "stderr" && stName != "stderr" {
+				return
+			}
+			tag := "[" + j.ID + "]"
+			if (stream == "" || stream == "all" || stream == "combined") && stName == "stderr" {
+				tag = "[" + j.ID + ":err]"
+			}
+			all = append(all, mergedLine{ts: ts, seq: seq, text: tag + " " + line})
+		}
+
+		for _, ch := range chunks {
+			if ch.stream == "stderr" {
+				if pendingErr == "" {
+					tsErr, seqErr = ch.ts, ch.seq
+				}
+				pendingErr += ch.text
+				for {
+					idx := strings.IndexByte(pendingErr, '\n')
+					if idx < 0 {
+						break
+					}
+					flush("stderr", strings.TrimSuffix(pendingErr[:idx], "\r"), tsErr, seqErr)
+					pendingErr = pendingErr[idx+1:]
+					tsErr, seqErr = ch.ts, ch.seq
+				}
+			} else {
+				if pendingOut == "" {
+					tsOut, seqOut = ch.ts, ch.seq
+				}
+				pendingOut += ch.text
+				for {
+					idx := strings.IndexByte(pendingOut, '\n')
+					if idx < 0 {
+						break
+					}
+					flush("stdout", strings.TrimSuffix(pendingOut[:idx], "\r"), tsOut, seqOut)
+					pendingOut = pendingOut[idx+1:]
+					tsOut, seqOut = ch.ts, ch.seq
+				}
+			}
+		}
+		if pendingOut != "" {
+			flush("stdout", strings.TrimSuffix(pendingOut, "\r"), tsOut, seqOut)
+		}
+		if pendingErr != "" {
+			flush("stderr", strings.TrimSuffix(pendingErr, "\r"), tsErr, seqErr)
+		}
+	}
+
+	sort.SliceStable(all, func(i, j int) bool {
+		if !all[i].ts.Equal(all[j].ts) {
+			return all[i].ts.Before(all[j].ts)
+		}
+		return all[i].seq < all[j].seq
+	})
+
+	lines := make([]string, len(all))
+	for i, m := range all {
+		lines[i] = m.text
+	}
+	if tailN > 0 && len(lines) > tailN {
+		lines = lines[len(lines)-tailN:]
+	}
+	return val.NewLinesFromSlice(lines), nil
 }
 
 // Read reads a file from target as immutable Lines (@readonly).

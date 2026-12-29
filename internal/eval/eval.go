@@ -330,6 +330,33 @@ func tailPreview(v val.Value, maxLines, maxBytes int) string {
 	return text
 }
 
+func extractJobIDs(fnName string, pos []val.Value) ([]string, error) {
+	if len(pos) == 0 {
+		return nil, fmt.Errorf("%s() requires a List of RunningHandles or variadic job arguments", fnName)
+	}
+	var ids []string
+	if len(pos) == 1 {
+		if lv, ok := pos[0].(*val.ListVal); ok {
+			for i, it := range lv.Items {
+				rh, ok := it.(*val.RunningHandleVal)
+				if !ok {
+					return nil, fmt.Errorf("%s() list item %d must be RunningHandle, got %s", fnName, i, it.Kind())
+				}
+				ids = append(ids, rh.ID)
+			}
+			return ids, nil
+		}
+	}
+	for i, p := range pos {
+		rh, ok := p.(*val.RunningHandleVal)
+		if !ok {
+			return nil, fmt.Errorf("%s() arg %d must be RunningHandle (or pass a List of RunningHandles), got %s", fnName, i+1, p.Kind())
+		}
+		ids = append(ids, rh.ID)
+	}
+	return ids, nil
+}
+
 func formatPeek(v val.Value, n, maxBytes int) string {
 	if n <= 0 {
 		n = 5
@@ -823,6 +850,57 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 				})
 			}
 			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
+		case "wait_all":
+			ids, err := extractJobIDs("wait_all", pos)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			timeout := 60 * time.Second
+			if tv, ok := kw["timeout"]; ok {
+				d, err := time.ParseDuration(val.ScalarString(tv))
+				if err != nil {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_all timeout %q", val.ScalarString(tv))
+				}
+				timeout = d
+			}
+			tbl, err := ev.Runner.JobWaitAll(ctx, ids, timeout)
+			return tbl, nil, val.EffectReadonly, nil, effs, err
+		case "wait_any":
+			ids, err := extractJobIDs("wait_any", pos)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			pattern := ""
+			if pv, ok := kw["pattern"]; ok {
+				pattern = val.ScalarString(pv)
+			}
+			timeout := 60 * time.Second
+			if tv, ok := kw["timeout"]; ok {
+				d, err := time.ParseDuration(val.ScalarString(tv))
+				if err != nil {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_any timeout %q", val.ScalarString(tv))
+				}
+				timeout = d
+			}
+			rec, err := ev.Runner.JobWaitAny(ctx, ids, pattern, timeout)
+			return rec, nil, val.EffectReadonly, nil, effs, err
+		case "merge":
+			ids, err := extractJobIDs("merge", pos)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			tailN := 50
+			if tv, ok := kw["tail"]; ok {
+				if iv, ok := tv.(*val.IntVal); ok {
+					tailN = int(iv.V)
+				}
+			}
+			stream := "all"
+			if sv, ok := kw["stream"]; ok {
+				stream = val.ScalarString(sv)
+			}
+			lines, err := ev.Runner.JobMerge(ids, tailN, stream)
+			return lines, nil, val.EffectReadonly, nil, effs, err
 		default:
 			if recipe, ok := ev.Store.GetRecipe(id.Name); ok {
 				if len(kw) > 0 {

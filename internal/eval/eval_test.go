@@ -708,3 +708,43 @@ emit(logs | count)
 		t.Fatalf("expected full 20 lines retained in L2 after peek, got: %q", res.Emits[1].Text)
 	}
 }
+
+func TestStreamCombinatorsWaitAllWaitAnyMerge(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	res := ev.EvalCell(ctx, `
+host = local()
+cmds = ["echo alpha_done", "echo beta_out; echo beta_warn >&2"]
+jobs = cmds | map c => host.run(c, effect="@readonly")
+summary = wait_all(jobs, timeout="5s")
+combined = merge(jobs, tail=20)
+emit(summary)
+emit(combined)
+`)
+	if res.Failure != nil {
+		t.Fatalf("wait_all/merge cell failed: %s", res.Failure.Format())
+	}
+	if !strings.Contains(res.Emits[0].Text, "alpha_done") || !strings.Contains(res.Emits[0].Text, "exited") {
+		t.Fatalf("unexpected wait_all table: %q", res.Emits[0].Text)
+	}
+	if !strings.Contains(res.Emits[1].Text, "alpha_done") || !strings.Contains(res.Emits[1].Text, ":err] beta_warn") {
+		t.Fatalf("unexpected merge output: %q", res.Emits[1].Text)
+	}
+
+	// wait_any races two live jobs and wakes on the first pattern match.
+	resRace := ev.EvalCell(ctx, `
+slow = host.run("sleep 3; echo SLOW_READY", effect="@readonly")
+fast = host.run("sleep 0.05; echo FAST_READY port=9000; sleep 3", effect="@readonly")
+winner = wait_any(slow, fast, pattern="READY", timeout="3s")
+emit(winner)
+k1 = slow.kill()
+k2 = fast.kill()
+`)
+	if resRace.Failure != nil {
+		t.Fatalf("wait_any race cell failed: %s", resRace.Failure.Format())
+	}
+	if !strings.Contains(resRace.Emits[0].Text, "matched: true") || !strings.Contains(resRace.Emits[0].Text, "FAST_READY") {
+		t.Fatalf("expected fast job to win wait_any, got: %q", resRace.Emits[0].Text)
+	}
+}

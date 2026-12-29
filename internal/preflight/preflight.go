@@ -24,15 +24,18 @@ func (d *Diagnostic) Error() string {
 }
 
 var builtinFuncs = map[string]val.Kind{
-	"local":   val.KindTarget,
-	"ssh":     val.KindTarget,
-	"emit":    val.KindNone,
-	"peek":    val.KindNone,
-	"fail":    val.KindNone,
-	"compact": val.KindRecord,
-	"preview": val.KindString,
-	"handles": val.KindTable,
-	"effects": val.KindTable,
+	"local":    val.KindTarget,
+	"ssh":      val.KindTarget,
+	"emit":     val.KindNone,
+	"peek":     val.KindNone,
+	"fail":     val.KindNone,
+	"compact":  val.KindRecord,
+	"preview":  val.KindString,
+	"handles":  val.KindTable,
+	"effects":  val.KindTable,
+	"wait_all": val.KindTable,
+	"wait_any": val.KindRecord,
+	"merge":    val.KindLines,
 }
 
 var targetMethods = map[string]val.Kind{
@@ -111,6 +114,8 @@ var builtinHints = map[string]string{
 	"bash":  "local().exec(...)",
 	"sh":    "local().exec(...)",
 	"cmd":   "local().exec(...)",
+	"race":  "wait_any",
+	"join":  "wait_all",
 }
 
 // Check runs sub-second static validation over a parsed cell against the
@@ -471,6 +476,28 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				Step:    step,
 				Span:    call.Span,
 				Message: fmt.Sprintf("unknown function %q%s; run `seki guide` for built-in primitives", callee.Name, hint),
+			}
+		}
+		if callee.Name == "wait_all" || callee.Name == "wait_any" || callee.Name == "merge" {
+			if len(call.Args) == 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: fmt.Sprintf("%s() requires a List of RunningHandles (or variadic job handles)", callee.Name),
+				}
+			}
+			for _, a := range call.Args {
+				if a.Name == "timeout" {
+					if s, ok := a.Value.(*lang.StringLit); ok {
+						if _, err := time.ParseDuration(s.Value); err != nil {
+							return "", &Diagnostic{
+								Step:    step,
+								Span:    a.Span,
+								Message: fmt.Sprintf("invalid timeout=%q; use a Go duration like \"60s\" or \"500ms\"", s.Value),
+							}
+						}
+					}
+				}
 			}
 		}
 		if callee.Name == "peek" {
