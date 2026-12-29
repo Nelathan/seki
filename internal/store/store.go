@@ -54,10 +54,12 @@ type TurnRecord struct {
 // CompactionRecord records an explicit chapter-end compaction without
 // deleting the raw TurnRecords in L3.
 type CompactionRecord struct {
-	FromTurn  int
-	ToTurn    int
-	Summary   string
-	Timestamp time.Time
+	ID          string    `json:"id"`
+	FromSummary string    `json:"from_summary,omitempty"`
+	FromTurn    int       `json:"from_turn"`
+	ToTurn      int       `json:"to_turn"`
+	Summary     string    `json:"summary"`
+	Timestamp   time.Time `json:"timestamp"`
 }
 
 // SessionStore holds a single session's immutable L2 handles, append-only
@@ -269,18 +271,86 @@ func (s *SessionStore) AppendTurn(source string, receipts, emits []string, errMs
 	return rec
 }
 
-// RecordCompaction logs an explicit range compaction into L3 metadata.
-func (s *SessionStore) RecordCompaction(fromTurn, toTurn int, summary string) CompactionRecord {
+// RecordCompaction logs an explicit chapter/range compaction into L3 metadata
+// and assigns a sequential summary ID ("s1", "s2", ...).
+//
+// Range defaults:
+//   - If fromSummary != "", the range starts at that summary's FromTurn (rolling up
+//     fromSummary..sN + subsequent turns into a new summary).
+//   - Else if fromTurn <= 0, the range starts strictly after the previous summary
+//     (last.ToTurn + 1, or 1 if none exist), keeping prior summaries untouched.
+//   - If toTurn <= 0, the range ends before currentTurn (currentTurn - 1).
+func (s *SessionStore) RecordCompaction(fromSummary string, fromTurn, toTurn, currentTurn int, summary string) (CompactionRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if fromSummary != "" {
+		found := false
+		var ids []string
+		for _, prev := range s.compactions {
+			ids = append(ids, prev.ID)
+			if strings.EqualFold(prev.ID, fromSummary) {
+				fromSummary = prev.ID
+				fromTurn = prev.FromTurn
+				found = true
+				break
+			}
+		}
+		if !found {
+			if len(ids) == 0 {
+				return CompactionRecord{}, fmt.Errorf("unknown summary %q; no summaries exist yet (call compact(\"...\") without from=)", fromSummary)
+			}
+			return CompactionRecord{}, fmt.Errorf("unknown summary %q; available summaries: %s", fromSummary, strings.Join(ids, ", "))
+		}
+	}
+
+	if fromTurn <= 0 {
+		if len(s.compactions) > 0 {
+			fromTurn = s.compactions[len(s.compactions)-1].ToTurn + 1
+		} else {
+			fromTurn = 1
+		}
+	}
+	if toTurn <= 0 {
+		if currentTurn > 1 {
+			toTurn = currentTurn - 1
+		} else {
+			toTurn = 1
+		}
+	}
+	if toTurn < fromTurn {
+		toTurn = fromTurn
+	}
+
+	id := fmt.Sprintf("s%d", len(s.compactions)+1)
 	c := CompactionRecord{
-		FromTurn:  fromTurn,
-		ToTurn:    toTurn,
-		Summary:   summary,
-		Timestamp: time.Now().UTC(),
+		ID:          id,
+		FromSummary: fromSummary,
+		FromTurn:    fromTurn,
+		ToTurn:      toTurn,
+		Summary:     summary,
+		Timestamp:   time.Now().UTC(),
 	}
 	s.compactions = append(s.compactions, c)
-	return c
+	return c, nil
+}
+
+// ListSummaries returns all recorded chapter summaries in L3 as a TableVal.
+func (s *SessionStore) ListSummaries() *val.TableVal {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cols := []string{"id", "from_summary", "from_turn", "to_turn", "summary"}
+	rows := make([]map[string]val.Value, 0, len(s.compactions))
+	for _, c := range s.compactions {
+		rows = append(rows, map[string]val.Value{
+			"id":           &val.StringVal{V: c.ID},
+			"from_summary": &val.StringVal{V: c.FromSummary},
+			"from_turn":    &val.IntVal{V: int64(c.FromTurn)},
+			"to_turn":      &val.IntVal{V: int64(c.ToTurn)},
+			"summary":      &val.StringVal{V: c.Summary},
+		})
+	}
+	return &val.TableVal{Columns: cols, Rows: rows}
 }
 
 // ZoomL3 returns raw turns in [fromTurn, toTurn] (1-based inclusive) as a TableVal.

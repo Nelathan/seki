@@ -73,10 +73,11 @@ type EmitOutput struct {
 
 // CellResult is the L1 output returned to the model after evaluating a cell.
 type CellResult struct {
-	Turn     int
-	Receipts []string
-	Emits    []EmitOutput
-	Failure  *FailureReceipt
+	Turn        int
+	Receipts    []string
+	Emits       []EmitOutput
+	Compactions []store.CompactionRecord
+	Failure     *FailureReceipt
 }
 
 // Evaluator executes parsed cells against a SessionStore and Runner.
@@ -87,6 +88,7 @@ type Evaluator struct {
 	env         []map[string]val.Value
 	whereRow    map[string]val.Value // active row fields during shorthand `where`
 	recipeDepth int
+	cellComp    []store.CompactionRecord
 }
 
 const maxRecipeDepth = 32
@@ -141,6 +143,7 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 // caller's directory.
 func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *CellResult {
 	ev.currentCwd = cwd
+	ev.cellComp = nil
 	turn := ev.Store.NextTurn()
 	res := &CellResult{Turn: turn}
 
@@ -258,6 +261,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 		res.Receipts = append(res.Receipts, val.FormatReceipt(entry.Name, entry.Value, entry.Exit, entry.Duration, entry.Effect))
 	}
 
+	res.Compactions = append([]store.CompactionRecord(nil), ev.cellComp...)
 	ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), "")
 	return res
 }
@@ -777,20 +781,66 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("%s", msg)
 		case "compact":
-			if len(pos) < 3 {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn, to_turn, summary) requires 3 arguments")
+			// Supported forms:
+			//   compact("summary")                            -> after last summary .. before current turn
+			//   compact("merged summary", from="s2")          -> from summary s2 .. before current turn
+			//   compact("summary", from=3, to=7)              -> explicit turn range
+			//   compact(1, 3, "summary")                      -> legacy positional form
+			var fromSummary string
+			var fromTurn, toTurn int
+			var summary string
+
+			if len(pos) >= 3 {
+				fromI, ok1 := pos[0].(*val.IntVal)
+				toI, ok2 := pos[1].(*val.IntVal)
+				sumS, ok3 := pos[2].(*val.StringVal)
+				if !ok1 || !ok2 || !ok3 {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn: Int, to_turn: Int, summary: String) argument type mismatch")
+				}
+				fromTurn = int(fromI.V)
+				toTurn = int(toI.V)
+				summary = sumS.V
+			} else if len(pos) >= 1 {
+				sumS, ok := pos[0].(*val.StringVal)
+				if !ok {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|N], [to=N]) expects summary String first")
+				}
+				summary = sumS.V
+			} else if sv, ok := kw["summary"]; ok {
+				summary = val.ScalarString(sv)
+			} else {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|N], [to=N]) requires a summary string")
 			}
-			fromI, ok1 := pos[0].(*val.IntVal)
-			toI, ok2 := pos[1].(*val.IntVal)
-			sumS, ok3 := pos[2].(*val.StringVal)
-			if !ok1 || !ok2 || !ok3 {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn: Int, to_turn: Int, summary: String) argument type mismatch")
+
+			if fv, ok := kw["from"]; ok {
+				switch x := fv.(type) {
+				case *val.StringVal:
+					fromSummary = x.V
+				case *val.IntVal:
+					fromTurn = int(x.V)
+				default:
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact from= must be a summary ID String (e.g. \"s2\") or turn Int, got %s", fv.Kind())
+				}
 			}
-			rec := ev.Store.RecordCompaction(int(fromI.V), int(toI.V), sumS.V)
-			out := val.NewRecord([]string{"from_turn", "to_turn", "summary"}, map[string]val.Value{
-				"from_turn": &val.IntVal{V: int64(rec.FromTurn)},
-				"to_turn":   &val.IntVal{V: int64(rec.ToTurn)},
-				"summary":   &val.StringVal{V: rec.Summary},
+			if tv, ok := kw["to"]; ok {
+				iv, ok := tv.(*val.IntVal)
+				if !ok {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact to= must be a turn Int, got %s", tv.Kind())
+				}
+				toTurn = int(iv.V)
+			}
+
+			rec, err := ev.Store.RecordCompaction(fromSummary, fromTurn, toTurn, turn, summary)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			ev.cellComp = append(ev.cellComp, rec)
+			out := val.NewRecord([]string{"id", "from_summary", "from_turn", "to_turn", "summary"}, map[string]val.Value{
+				"id":           &val.StringVal{V: rec.ID},
+				"from_summary": &val.StringVal{V: rec.FromSummary},
+				"from_turn":    &val.IntVal{V: int64(rec.FromTurn)},
+				"to_turn":      &val.IntVal{V: int64(rec.ToTurn)},
+				"summary":      &val.StringVal{V: rec.Summary},
 			})
 			return out, nil, val.EffectReadonly, nil, effs, nil
 		case "preview":
@@ -943,6 +993,8 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("l3.search(pattern) requires a pattern string")
 				}
 				return ev.Store.SearchL3(val.ScalarString(pos[0])), nil, val.EffectReadonly, nil, effs, nil
+			case "summaries":
+				return ev.Store.ListSummaries(), nil, val.EffectReadonly, nil, effs, nil
 			default:
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown l3 method %q", fe.Field)
 			}

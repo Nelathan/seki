@@ -31,13 +31,14 @@ type Request struct {
 
 // Response is a newline-delimited JSON-RPC response.
 type Response struct {
-	OK       bool              `json:"ok"`
-	Error    string            `json:"error,omitempty"`
-	Turn     int               `json:"turn,omitempty"`
-	Receipts []string          `json:"receipts,omitempty"`
-	Emits    []eval.EmitOutput `json:"emits,omitempty"`
-	Failure  *FailurePayload   `json:"failure,omitempty"`
-	Sessions []SessionInfo     `json:"sessions,omitempty"`
+	OK          bool                     `json:"ok"`
+	Error       string                   `json:"error,omitempty"`
+	Turn        int                      `json:"turn,omitempty"`
+	Receipts    []string                 `json:"receipts,omitempty"`
+	Emits       []eval.EmitOutput        `json:"emits,omitempty"`
+	Compactions []store.CompactionRecord `json:"compactions,omitempty"`
+	Failure     *FailurePayload          `json:"failure,omitempty"`
+	Sessions    []SessionInfo            `json:"sessions,omitempty"`
 }
 
 type FailurePayload struct {
@@ -267,10 +268,11 @@ func (s *Server) dispatch(ctx context.Context, req *Request) Response {
 		sess.mu.Unlock()
 
 		resp := Response{
-			OK:       res.Failure == nil,
-			Turn:     res.Turn,
-			Receipts: res.Receipts,
-			Emits:    res.Emits,
+			OK:          res.Failure == nil,
+			Turn:        res.Turn,
+			Receipts:    res.Receipts,
+			Emits:       res.Emits,
+			Compactions: res.Compactions,
 		}
 		if res.Failure != nil {
 			resp.Error = res.Failure.Error

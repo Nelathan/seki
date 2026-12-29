@@ -748,3 +748,52 @@ k2 = fast.kill()
 		t.Fatalf("expected fast job to win wait_any, got: %q", resRace.Emits[0].Text)
 	}
 }
+
+func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	ev.EvalCell(ctx, `host = local()`)                                // turn 1
+	ev.EvalCell(ctx, `a = host.exec("echo one", effect="@readonly")`) // turn 2
+	ev.EvalCell(ctx, `b = host.exec("echo two", effect="@readonly")`) // turn 3
+
+	// Turn 4: default compact("...") covers turns 1..3 -> s1.
+	c1 := ev.EvalCell(ctx, `s1 = compact("chapter 1 done"); emit(s1)`)
+	if c1.Failure != nil || len(c1.Compactions) != 1 {
+		t.Fatalf("s1 compact failed: %+v %+v", c1.Failure, c1.Compactions)
+	}
+	if c1.Compactions[0].ID != "s1" || c1.Compactions[0].FromTurn != 1 || c1.Compactions[0].ToTurn != 3 || c1.Compactions[0].FromSummary != "" {
+		t.Fatalf("unexpected s1 record: %+v", c1.Compactions[0])
+	}
+
+	ev.EvalCell(ctx, `c = host.exec("echo three", effect="@readonly")`) // turn 5
+
+	// Turn 6: default compact("...") starts strictly after s1 (turns 4..5) -> s2.
+	c2 := ev.EvalCell(ctx, `s2 = compact("chapter 2 done")`)
+	if c2.Failure != nil || len(c2.Compactions) != 1 {
+		t.Fatalf("s2 compact failed: %+v", c2.Failure)
+	}
+	if c2.Compactions[0].ID != "s2" || c2.Compactions[0].FromTurn != 4 || c2.Compactions[0].ToTurn != 5 || c2.Compactions[0].FromSummary != "" {
+		t.Fatalf("unexpected s2 record: %+v", c2.Compactions[0])
+	}
+
+	ev.EvalCell(ctx, `d = host.exec("echo four", effect="@readonly")`) // turn 7
+
+	// Turn 8: compact("...", from="s2") rolls up s2..before turn 8 (turns 4..7) -> s3, keeping s1 untouched.
+	c3 := ev.EvalCell(ctx, `s3 = compact("chapters 2+3 rolled up", from="s2"); emit(l3.summaries())`)
+	if c3.Failure != nil || len(c3.Compactions) != 1 {
+		t.Fatalf("s3 rollup compact failed: %+v", c3.Failure)
+	}
+	if c3.Compactions[0].ID != "s3" || c3.Compactions[0].FromSummary != "s2" || c3.Compactions[0].FromTurn != 4 || c3.Compactions[0].ToTurn != 7 {
+		t.Fatalf("unexpected s3 record: %+v", c3.Compactions[0])
+	}
+	if len(c3.Emits) != 1 || !strings.Contains(c3.Emits[0].Text, "s1") || !strings.Contains(c3.Emits[0].Text, "s3") {
+		t.Fatalf("unexpected l3.summaries() emit: %+v", c3.Emits)
+	}
+
+	// Unknown summary ID fails cleanly with available IDs.
+	bad := ev.EvalCell(ctx, `x = compact("nope", from="s99")`)
+	if bad.Failure == nil || !strings.Contains(bad.Failure.Error, "s1, s2, s3") {
+		t.Fatalf("expected unknown summary error listing s1, s2, s3, got: %+v", bad.Failure)
+	}
+}

@@ -62,8 +62,9 @@ var jobMethods = map[string]val.Kind{
 }
 
 var l3Methods = map[string]val.Kind{
-	"zoom":   val.KindTable,
-	"search": val.KindTable,
+	"zoom":      val.KindTable,
+	"search":    val.KindTable,
+	"summaries": val.KindTable,
 }
 
 var validPipeVerbs = map[string]bool{
@@ -296,7 +297,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown l3 method %q; valid l3 methods: zoom, search", e.Field),
+				Message: fmt.Sprintf("unknown l3 method %q; valid l3 methods: zoom, search, summaries", e.Field),
 			}
 		}
 		if objKind == val.KindTarget {
