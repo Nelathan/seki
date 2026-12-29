@@ -328,3 +328,148 @@ emit(bt)
 		t.Fatalf("unexpected backtick raw string: %q", res.Emits[4].Text)
 	}
 }
+
+func TestTargetEditSingleMultiHunkDryRunAndErrors(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "app.go")
+	orig := "package app\n\nfunc a() int { return 1 }\nfunc b() int { return 1 }\n"
+	if err := os.WriteFile(srcPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Ambiguous target fails with line numbers and touches zero bytes.
+	resAmb := ev.EvalCellWithCwd(ctx, `
+host = local()
+e_bad = host.edit("app.go", "return 1", "return 2")
+`, dir)
+	if resAmb.Failure == nil || !strings.Contains(resAmb.Failure.Error, "lines 3, 4") {
+		t.Fatalf("expected ambiguity error with lines 3, 4, got: %+v", resAmb.Failure)
+	}
+
+	// 2. dry_run=true returns diff without modifying file or logging effect.
+	effBefore := len(ev.Store.ListEffects())
+	resDry := ev.EvalCellWithCwd(ctx, `
+d = host.edit("app.go", "func a() int { return 1 }", "func a() int { return 10 }", dry_run=true)
+emit(d)
+`, dir)
+	if resDry.Failure != nil || len(resDry.Emits) != 1 || !strings.Contains(resDry.Emits[0].Text, "+func a() int { return 10 }") {
+		t.Fatalf("dry_run edit failed: %+v %+v", resDry.Emits, resDry.Failure)
+	}
+	if len(ev.Store.ListEffects()) != effBefore {
+		t.Fatalf("dry_run edit should not log effect")
+	}
+	rawAfterDry, _ := os.ReadFile(srcPath)
+	if string(rawAfterDry) != orig {
+		t.Fatalf("dry_run modified file")
+	}
+
+	// 3. Atomic multi-hunk failure: hunk 2 missing must leave file untouched.
+	resAtomFail := ev.EvalCellWithCwd(ctx, `
+e_fail = host.edit("app.go", [
+  { old: "func a() int { return 1 }", new: "func a() int { return 99 }" },
+  { old: "does not exist", new: "nope" }
+])
+`, dir)
+	if resAtomFail.Failure == nil || !strings.Contains(resAtomFail.Failure.Error, "hunk 2") {
+		t.Fatalf("expected hunk 2 failure, got: %+v", resAtomFail.Failure)
+	}
+	rawAfterAtomFail, _ := os.ReadFile(srcPath)
+	if string(rawAfterAtomFail) != orig {
+		t.Fatalf("failed multi-hunk edit mutated file!")
+	}
+
+	// 4. Atomic multi-hunk success.
+	resOk := ev.EvalCellWithCwd(ctx, `
+e_ok = host.edit("app.go", [
+  { old: "func a() int { return 1 }", new: "func a() int { return 10 }" },
+  { old: "func b() int { return 1 }", new: "func b() int { return 20 }" }
+])
+emit(e_ok)
+`, dir)
+	if resOk.Failure != nil {
+		t.Fatalf("multi-hunk edit failed: %s", resOk.Failure.Format())
+	}
+	rawAfterOk, _ := os.ReadFile(srcPath)
+	if !strings.Contains(string(rawAfterOk), "return 10") || !strings.Contains(string(rawAfterOk), "return 20") {
+		t.Fatalf("unexpected file contents after multi-hunk edit: %q", string(rawAfterOk))
+	}
+}
+
+func TestTargetGrepAllowFailPipeContextJsonlWaitForAndHints(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ".git", "hidden.go"), []byte("NEEDLE\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("l1\nNEEDLE here\nl3\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "b.txt"), []byte("NEEDLE ignored by glob\n"), 0o644)
+
+	res := ev.EvalCellWithCwd(ctx, `
+host = local()
+hits = host.grep("NEEDLE", glob="*.go")
+zero = host.grep("NO_SUCH_TOKEN")
+fail_ok = host.exec("echo failed_test; exit 2", effect="@readonly", allow_fail=true)
+emit(hits)
+emit(zero | count)
+emit(fail_ok)
+`, dir)
+	if res.Failure != nil {
+		t.Fatalf("unexpected failure: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 3 {
+		t.Fatalf("expected 3 emits, got %d", len(res.Emits))
+	}
+	if !strings.Contains(res.Emits[0].Text, "a.go") || strings.Contains(res.Emits[0].Text, ".git") || strings.Contains(res.Emits[0].Text, "b.txt") {
+		t.Fatalf("unexpected target.grep emit: %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "0" {
+		t.Fatalf("expected 0-match grep count 0, got %q", res.Emits[1].Text)
+	}
+	if res.Emits[2].Text != "failed_test" || !strings.Contains(res.Receipts[3], "exit=2") {
+		t.Fatalf("unexpected allow_fail output/receipt: emit=%q receipt=%q", res.Emits[2].Text, res.Receipts[3])
+	}
+
+	// Pipe grep context + jsonl + job.wait_for
+	res2 := ev.EvalCellWithCwd(ctx, `
+log = host.exec("printf 'a\nERR1\nb\nc\nd\nERR2\ne\n'", effect="@readonly")
+ctx_hits = log | grep "ERR" context=1 numbered=true
+emit(ctx_hits)
+
+jl = host.exec("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'", effect="@readonly")
+tbl = jl | jsonl | where n > 2 | select name
+emit(tbl)
+
+job = host.run("echo boot; sleep 0.05; echo SERVER_READY port=8080; sleep 2", effect="@readonly")
+w = job.wait_for("SERVER_READY", timeout="3s")
+emit(w)
+k = job.kill()
+`, dir)
+	if res2.Failure != nil {
+		t.Fatalf("pipe context/jsonl/wait_for failed: %s", res2.Failure.Format())
+	}
+	if !strings.Contains(res2.Emits[0].Text, "1: a") || !strings.Contains(res2.Emits[0].Text, "--") || !strings.Contains(res2.Emits[0].Text, "7: e") {
+		t.Fatalf("unexpected pipe grep context output: %q", res2.Emits[0].Text)
+	}
+	if !strings.Contains(res2.Emits[1].Text, "beta") || strings.Contains(res2.Emits[1].Text, "alpha") {
+		t.Fatalf("unexpected jsonl table output: %q", res2.Emits[1].Text)
+	}
+	if !strings.Contains(res2.Emits[2].Text, "matched: true") || !strings.Contains(res2.Emits[2].Text, "SERVER_READY") {
+		t.Fatalf("unexpected wait_for output: %q", res2.Emits[2].Text)
+	}
+
+	// Preflight "did you mean" diagnostics.
+	h1 := ev.EvalCell(ctx, `x = host.search("foo")`)
+	if h1.Failure == nil || !strings.Contains(h1.Failure.Error, `did you mean "grep"`) {
+		t.Fatalf("expected did-you-mean grep hint, got: %+v", h1.Failure)
+	}
+	h2 := ev.EvalCell(ctx, `y = log | filter line contains "a"`)
+	if h2.Failure == nil || !strings.Contains(h2.Failure.Error, `did you mean "where"`) {
+		t.Fatalf("expected did-you-mean where hint, got: %+v", h2.Failure)
+	}
+	h3 := ev.EvalCell(ctx, `print(log)`)
+	if h3.Failure == nil || !strings.Contains(h3.Failure.Error, `did you mean emit`) {
+		t.Fatalf("expected did-you-mean emit hint, got: %+v", h3.Failure)
+	}
+}

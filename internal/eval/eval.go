@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -664,7 +665,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 		case *val.TargetVal:
 			return ev.evalTargetMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs)
 		case *val.RunningHandleVal:
-			return ev.evalJobMethod(ctx, turn, step, recv, fe.Field, pos, effs)
+			return ev.evalJobMethod(ctx, turn, step, recv, fe.Field, pos, kw, effs)
 		default:
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("%s has no method %q", recv.Kind(), fe.Field)
 		}
@@ -709,6 +710,114 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		}
 		tbl, ex, err := ev.Runner.Glob(ctx, target, val.ScalarString(pos[0]))
 		return tbl, ex, val.EffectReadonly, nil, effs, err
+	case "grep":
+		if len(pos) < 1 {
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.grep(pattern, path=\".\", glob=\"\", context=0) requires a regex pattern")
+		}
+		pat := val.ScalarString(pos[0])
+		searchPath := "."
+		if len(pos) >= 2 {
+			searchPath = val.ScalarString(pos[1])
+		}
+		if pv, ok := kw["path"]; ok {
+			searchPath = val.ScalarString(pv)
+		}
+		globPat := ""
+		if gv, ok := kw["glob"]; ok {
+			globPat = val.ScalarString(gv)
+		}
+		before, after := 0, 0
+		if cv, ok := kw["context"]; ok {
+			if iv, ok := cv.(*val.IntVal); ok {
+				before = int(iv.V)
+				after = int(iv.V)
+			}
+		}
+		if bv, ok := kw["before"]; ok {
+			if iv, ok := bv.(*val.IntVal); ok {
+				before = int(iv.V)
+			}
+		}
+		if av, ok := kw["after"]; ok {
+			if iv, ok := av.(*val.IntVal); ok {
+				after = int(iv.V)
+			}
+		}
+		tbl, ex, err := ev.Runner.Grep(ctx, target, pat, searchPath, globPat, before, after)
+		return tbl, ex, val.EffectReadonly, nil, effs, err
+	case "edit":
+		if len(pos) < 1 {
+			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit(path, old, new) requires path and edit hunks")
+		}
+		path := val.ScalarString(pos[0])
+		replaceAll := false
+		if av, ok := kw["all"]; ok {
+			if bv, ok := av.(*val.BoolVal); ok {
+				replaceAll = bv.V
+			}
+		}
+		dryRun := false
+		if dr, ok := kw["dry_run"]; ok {
+			if bv, ok := dr.(*val.BoolVal); ok {
+				dryRun = bv.V
+			}
+		}
+		var edits []exec.EditSpec
+		parseListEdits := func(lv *val.ListVal) error {
+			for i, item := range lv.Items {
+				rec, ok := item.(*val.RecordVal)
+				if !ok {
+					return fmt.Errorf("edit item %d must be a Record {old: ..., new: ...}", i+1)
+				}
+				oldV, ok1 := rec.Fields["old"]
+				newV, ok2 := rec.Fields["new"]
+				if !ok1 || !ok2 {
+					return fmt.Errorf("edit item %d must have both 'old' and 'new' fields", i+1)
+				}
+				edits = append(edits, exec.EditSpec{
+					Old: string(oldV.Project()),
+					New: string(newV.Project()),
+				})
+			}
+			return nil
+		}
+		if evList, ok := kw["edits"]; ok {
+			lv, ok := evList.(*val.ListVal)
+			if !ok {
+				return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("edit edits= must be a List of {old: ..., new: ...}")
+			}
+			if err := parseListEdits(lv); err != nil {
+				return nil, nil, val.EffectCompensable, nil, effs, err
+			}
+		} else if len(pos) == 2 {
+			lv, ok := pos[1].(*val.ListVal)
+			if !ok {
+				return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit(path, old, new) requires old and new strings, or a list of {old, new} records")
+			}
+			if err := parseListEdits(lv); err != nil {
+				return nil, nil, val.EffectCompensable, nil, effs, err
+			}
+		} else if len(pos) >= 3 {
+			edits = []exec.EditSpec{{Old: string(pos[1].Project()), New: string(pos[2].Project())}}
+		} else if oldV, ok1 := kw["old"]; ok1 {
+			newV, ok2 := kw["new"]
+			if !ok2 {
+				return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit requires both old= and new=")
+			}
+			edits = []exec.EditSpec{{Old: string(oldV.Project()), New: string(newV.Project())}}
+		} else {
+			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit(path, old, new) requires old and new strings")
+		}
+		if !dryRun {
+			ef := ev.Store.LogEffect(turn, step, val.EffectCompensable, fmt.Sprintf("edit %s on %s (%d hunk(s))", path, target.Describe(), len(edits)), fmt.Sprintf("git checkout -- %s", path))
+			effs = append(effs, ef)
+		}
+		diffLines, ex, err := ev.Runner.Edit(ctx, target, path, edits, replaceAll, dryRun)
+		cls := val.EffectCompensable
+		if dryRun {
+			cls = val.EffectReadonly
+		}
+		return diffLines, ex, cls, nil, effs, err
 	case "write":
 		if len(pos) < 2 {
 			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.write(path, content) requires path and content")
@@ -764,6 +873,12 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid effect=%q; use @readonly, @compensable, or @irreversible", val.ScalarString(efv))
 			}
 		}
+		allowFail := false
+		if af, ok := kw["allow_fail"]; ok {
+			if bv, ok := af.(*val.BoolVal); ok {
+				allowFail = bv.V
+			}
+		}
 		if effect != val.EffectReadonly {
 			undo := ""
 			if uv, ok := kw["undo"]; ok {
@@ -776,9 +891,9 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		var ex *val.ExitVal
 		var err error
 		if method == "run" {
-			v, ex, err = ev.Runner.Run(ctx, target, cmdStr, timeout, onTimeout, effect)
+			v, ex, err = ev.Runner.Run(ctx, target, cmdStr, timeout, onTimeout, effect, allowFail)
 		} else {
-			v, ex, err = ev.Runner.Exec(ctx, target, cmdStr, timeout, onTimeout, effect)
+			v, ex, err = ev.Runner.Exec(ctx, target, cmdStr, timeout, onTimeout, effect, allowFail)
 		}
 		return v, ex, effect, nil, effs, err
 	default:
@@ -786,7 +901,7 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 	}
 }
 
-func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	switch method {
 	case "status":
 		rec, err := ev.Runner.JobStatus(job.ID)
@@ -814,6 +929,27 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 		}
 		ex, err := ev.Runner.JobWait(ctx, job.ID, timeout)
 		return ex, ex, val.EffectReadonly, nil, effs, err
+	case "wait_for":
+		if len(pos) < 1 {
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("job.wait_for(pattern, timeout=\"60s\") requires a regex pattern")
+		}
+		timeout := 60 * time.Second
+		if len(pos) >= 2 {
+			d, err := time.ParseDuration(val.ScalarString(pos[1]))
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_for timeout %q", val.ScalarString(pos[1]))
+			}
+			timeout = d
+		}
+		if tv, ok := kw["timeout"]; ok {
+			d, err := time.ParseDuration(val.ScalarString(tv))
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait_for timeout %q", val.ScalarString(tv))
+			}
+			timeout = d
+		}
+		rec, err := ev.Runner.JobWaitFor(ctx, job.ID, val.ScalarString(pos[0]), timeout)
+		return rec, nil, val.EffectReadonly, nil, effs, err
 	case "kill":
 		ef := ev.Store.LogEffect(turn, step, val.EffectIrreversible, fmt.Sprintf("kill job %s (%s)", job.ID, job.Cmd), "")
 		effs = append(effs, ef)
@@ -916,12 +1052,29 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			return nil, err
 		}
 		numbered := false
+		before, after := 0, 0
 		for _, a := range st.Args[1:] {
-			if a.Name == "numbered" {
-				if bv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, a.Value); err == nil {
-					if b, ok := bv.(*val.BoolVal); ok {
-						numbered = b.V
-					}
+			av, _, _, _, _, err := ev.evalExpr(ctx, turn, step, a.Value)
+			if err != nil {
+				return nil, err
+			}
+			switch a.Name {
+			case "numbered":
+				if b, ok := av.(*val.BoolVal); ok {
+					numbered = b.V
+				}
+			case "context":
+				if iv, ok := av.(*val.IntVal); ok {
+					before = int(iv.V)
+					after = int(iv.V)
+				}
+			case "before":
+				if iv, ok := av.(*val.IntVal); ok {
+					before = int(iv.V)
+				}
+			case "after":
+				if iv, ok := av.(*val.IntVal); ok {
+					after = int(iv.V)
 				}
 			}
 		}
@@ -935,12 +1088,50 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			lines = val.NewLines(string(input.Project()))
 		}
 		var out []string
+		if before <= 0 && after <= 0 {
+			for idx, l := range lines.Lines {
+				if re.MatchString(l) {
+					if numbered {
+						out = append(out, fmt.Sprintf("%d: %s", idx+1, l))
+					} else {
+						out = append(out, l)
+					}
+				}
+			}
+			return val.NewLinesFromSlice(out), nil
+		}
+		// Context-aware grep: merge overlapping [m-before, m+after] ranges.
+		type span struct{ lo, hi int }
+		var spans []span
 		for idx, l := range lines.Lines {
-			if re.MatchString(l) {
+			if !re.MatchString(l) {
+				continue
+			}
+			lo := idx - before
+			if lo < 0 {
+				lo = 0
+			}
+			hi := idx + after
+			if hi >= len(lines.Lines) {
+				hi = len(lines.Lines) - 1
+			}
+			if len(spans) > 0 && lo <= spans[len(spans)-1].hi+1 {
+				if hi > spans[len(spans)-1].hi {
+					spans[len(spans)-1].hi = hi
+				}
+			} else {
+				spans = append(spans, span{lo: lo, hi: hi})
+			}
+		}
+		for sIdx, sp := range spans {
+			if sIdx > 0 {
+				out = append(out, "--")
+			}
+			for i := sp.lo; i <= sp.hi; i++ {
 				if numbered {
-					out = append(out, fmt.Sprintf("%d: %s", idx+1, l))
+					out = append(out, fmt.Sprintf("%d: %s", i+1, lines.Lines[i]))
 				} else {
-					out = append(out, l)
+					out = append(out, lines.Lines[i])
 				}
 			}
 		}
@@ -1102,6 +1293,25 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			return nil, fmt.Errorf("json parse failed: %v", err)
 		}
 		return val.FromJSONValue(jv.Parsed), nil
+
+	case "jsonl":
+		lines, ok := input.(*val.LinesVal)
+		if !ok {
+			lines = val.NewLines(string(input.Project()))
+		}
+		var parsed []any
+		for i, l := range lines.Lines {
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" {
+				continue
+			}
+			var item any
+			if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
+				return nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
+			}
+			parsed = append(parsed, item)
+		}
+		return val.FromJSONValue(parsed), nil
 
 	case "lines":
 		return val.NewLines(string(input.Project())), nil

@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,12 +35,32 @@ type Job struct {
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	done       chan struct{}
+	notifyCh   chan struct{}
 }
 
 func (j *Job) appendOutput(p []byte) {
 	j.mu.Lock()
 	j.buf.Write(p)
+	if j.notifyCh != nil {
+		close(j.notifyCh)
+		j.notifyCh = make(chan struct{})
+	}
 	j.mu.Unlock()
+}
+
+func (j *Job) outputAndNotify() (status string, exitCode int, dur time.Duration, output string, notify <-chan struct{}) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	status = j.Status
+	exitCode = j.ExitCode
+	if j.FinishedAt.IsZero() {
+		dur = time.Since(j.StartedAt)
+	} else {
+		dur = j.FinishedAt.Sub(j.StartedAt)
+	}
+	output = j.buf.String()
+	notify = j.notifyCh
+	return
 }
 
 func (j *Job) snapshot() (status string, exitCode int, dur time.Duration, output string) {
@@ -175,6 +197,7 @@ func (r *Runner) startJob(target *val.TargetVal, shellCmd string) (*Job, error) 
 		cmd:        cmd,
 		cancel:     cancel,
 		done:       make(chan struct{}),
+		notifyCh:   make(chan struct{}),
 	}
 	r.jobs[id] = job
 	r.mu.Unlock()
@@ -235,8 +258,9 @@ func (r *Runner) killJob(job *Job, status string) {
 
 // Exec runs a command on target. If timeout expires and onTimeout=="detach",
 // returns a live RunningHandleVal; if "kill", kills the process group and
-// returns partial LinesVal + ExitVal(timed_out).
-func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass) (val.Value, *val.ExitVal, error) {
+// returns partial LinesVal + ExitVal(timed_out). When allowFail is true,
+// non-zero exits return (LinesVal, ExitVal, nil) without halting the cell.
+func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
 	job, err := r.startJob(target, shellCmd)
 	if err != nil {
 		return nil, nil, err
@@ -254,7 +278,7 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 		_, code, dur, out := job.snapshot()
 		ex := &val.ExitVal{Code: code, Duration: dur, Effect: effect}
 		lines := val.NewLines(out)
-		if code != 0 {
+		if code != 0 && !allowFail {
 			return lines, ex, fmt.Errorf("command exited with code %d on %s", code, target.Describe())
 		}
 		return lines, ex, nil
@@ -286,9 +310,8 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 }
 
 // Run launches a background/timeout-controlled job and returns a RunningHandleVal
-// (or LinesVal if it finishes within timeout when timeout > 0? Per SPEC.md §5,
-// app.run returns a RunningHandle on detach, or Lines+Exit on finish/kill).
-func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass) (val.Value, *val.ExitVal, error) {
+// (or LinesVal if it finishes within timeout when timeout > 0).
+func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
 	if timeout <= 0 {
 		job, err := r.startJob(target, shellCmd)
 		if err != nil {
@@ -302,7 +325,7 @@ func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string
 		}
 		return rh, &val.ExitVal{Code: 0, Duration: 0, Effect: effect}, nil
 	}
-	return r.Exec(ctx, target, shellCmd, timeout, onTimeout, effect)
+	return r.Exec(ctx, target, shellCmd, timeout, onTimeout, effect, allowFail)
 }
 
 func (r *Runner) getJob(id string) (*Job, error) {
@@ -389,6 +412,70 @@ func (r *Runner) JobWait(ctx context.Context, id string, timeout time.Duration) 
 	}
 }
 
+// JobWaitFor waits until the job's output matches pattern, the job exits, or
+// timeout elapses, eliminating manual sleep/status polling loops.
+func (r *Runner) JobWaitFor(ctx context.Context, id, pattern string, timeout time.Duration) (*val.RecordVal, error) {
+	job, err := r.getJob(id)
+	if err != nil {
+		return nil, err
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("wait_for invalid regex %q: %v", pattern, err)
+	}
+
+	var timerCh <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timerCh = t.C
+	}
+
+	makeRec := func(matched, timedOut bool, status, line string, code int, dur time.Duration) *val.RecordVal {
+		return val.NewRecord(
+			[]string{"matched", "status", "line", "exit_code", "duration", "timed_out"},
+			map[string]val.Value{
+				"matched":   &val.BoolVal{V: matched},
+				"status":    &val.StringVal{V: status},
+				"line":      &val.StringVal{V: line},
+				"exit_code": &val.IntVal{V: int64(code)},
+				"duration":  &val.StringVal{V: val.FormatDuration(dur)},
+				"timed_out": &val.BoolVal{V: timedOut},
+			},
+		)
+	}
+
+	for {
+		status, code, dur, out, notify := job.outputAndNotify()
+		for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if l != "" && re.MatchString(l) {
+				return makeRec(true, false, status, l, code, dur), nil
+			}
+		}
+		select {
+		case <-job.done:
+			// Final scan after EOF.
+			status, code, dur, out = job.snapshot()
+			for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+				if l != "" && re.MatchString(l) {
+					return makeRec(true, false, status, l, code, dur), nil
+				}
+			}
+			return makeRec(false, false, status, "", code, dur), nil
+		default:
+		}
+		select {
+		case <-notify:
+		case <-job.done:
+		case <-timerCh:
+			status, code, dur, _ = job.snapshot()
+			return makeRec(false, true, status, "", code, dur), nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("interrupted while waiting for %q on job %s", pattern, id)
+		}
+	}
+}
+
 func (r *Runner) JobKill(id string) (*val.ExitVal, error) {
 	job, err := r.getJob(id)
 	if err != nil {
@@ -415,11 +502,170 @@ func (r *Runner) Read(ctx context.Context, target *val.TargetVal, path string) (
 		}
 		return val.NewLines(string(data)), &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
-	v, ex, err := r.Exec(ctx, target, "cat -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly)
+	v, ex, err := r.Exec(ctx, target, "cat -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly, false)
 	if err != nil {
 		return nil, ex, err
 	}
 	return v.(*val.LinesVal), ex, nil
+}
+
+// EditSpec defines one exact-substring replacement hunk.
+type EditSpec struct {
+	Old string
+	New string
+}
+
+// Edit performs exact-match single- or multi-hunk replacement on a file across
+// local or remote targets. All hunks are validated before any bytes are written.
+// Returns a compact unified-diff LinesVal alongside the ExitVal.
+func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, edits []EditSpec, replaceAll, dryRun bool) (*val.LinesVal, *val.ExitVal, error) {
+	start := time.Now()
+	if len(edits) == 0 {
+		return nil, nil, fmt.Errorf("edit requires at least one replacement hunk")
+	}
+
+	var raw string
+	var perm os.FileMode = 0o644
+	if r.isPureLocal(target) {
+		fullPath := resolveLocalPath(target, path)
+		info, err := os.Stat(fullPath)
+		if err != nil {
+			return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, err
+		}
+		perm = info.Mode().Perm()
+		b, err := os.ReadFile(fullPath)
+		if err != nil {
+			return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, err
+		}
+		raw = string(b)
+	} else {
+		cmd := r.buildCommand(ctx, target, "cat -- "+shellQuote(path))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, fmt.Errorf("read %s failed: %s", path, strings.TrimSpace(string(out)))
+		}
+		raw = string(out)
+	}
+
+	// Validate and apply every hunk in memory first (atomic whole-file preflight).
+	updated := raw
+	var diffLines []string
+	diffLines = append(diffLines, "--- "+path, "+++ "+path)
+
+	for i, ed := range edits {
+		if ed.Old == "" {
+			return nil, nil, fmt.Errorf("edit hunk %d: old string must be non-empty", i+1)
+		}
+		count := strings.Count(updated, ed.Old)
+		if count == 0 {
+			hint := closestLineHint(updated, ed.Old)
+			return nil, nil, fmt.Errorf("edit hunk %d: target string not found in %s%s", i+1, path, hint)
+		}
+		if count > 1 && !replaceAll {
+			lineNums := matchLineNumbers(updated, ed.Old)
+			return nil, nil, fmt.Errorf("edit hunk %d: target string matched %d times in %s (lines %s); widen old string to make it unique or pass all=true", i+1, count, path, strings.Join(lineNums, ", "))
+		}
+
+		firstIdx := strings.Index(updated, ed.Old)
+		startLine := 1 + strings.Count(updated[:firstIdx], "\n")
+		oldSegs := strings.Split(strings.TrimSuffix(ed.Old, "\n"), "\n")
+		newSegs := strings.Split(strings.TrimSuffix(ed.New, "\n"), "\n")
+		if replaceAll && count > 1 {
+			diffLines = append(diffLines, fmt.Sprintf("@@ -%d +%d (%d occurrences) @@", startLine, startLine, count))
+		} else {
+			diffLines = append(diffLines, fmt.Sprintf("@@ -%d,%d +%d,%d @@", startLine, len(oldSegs), startLine, len(newSegs)))
+		}
+		for _, l := range oldSegs {
+			diffLines = append(diffLines, "-"+l)
+		}
+		for _, l := range newSegs {
+			diffLines = append(diffLines, "+"+l)
+		}
+
+		if replaceAll {
+			updated = strings.ReplaceAll(updated, ed.Old, ed.New)
+		} else {
+			updated = strings.Replace(updated, ed.Old, ed.New, 1)
+		}
+	}
+
+	if dryRun {
+		dur := time.Since(start)
+		return val.NewLinesFromSlice(diffLines), &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
+	}
+
+	if r.isPureLocal(target) {
+		fullPath := resolveLocalPath(target, path)
+		tmpFile, err := os.CreateTemp(filepath.Dir(fullPath), ".seki-edit-*")
+		if err != nil {
+			return nil, nil, err
+		}
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.WriteString(updated); err != nil {
+			tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, nil, err
+		}
+		if err := tmpFile.Chmod(perm); err != nil {
+			tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, nil, err
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, err
+		}
+		if err := os.Rename(tmpPath, fullPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, err
+		}
+	} else {
+		if _, _, err := r.Write(ctx, target, path, updated, false); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	dur := time.Since(start)
+	return val.NewLinesFromSlice(diffLines), &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectCompensable}, nil
+}
+
+func matchLineNumbers(content, needle string) []string {
+	var nums []string
+	offset := 0
+	for {
+		idx := strings.Index(content[offset:], needle)
+		if idx < 0 {
+			break
+		}
+		abs := offset + idx
+		lineNum := 1 + strings.Count(content[:abs], "\n")
+		nums = append(nums, strconv.Itoa(lineNum))
+		offset = abs + len(needle)
+		if len(nums) >= 10 {
+			nums = append(nums, "...")
+			break
+		}
+	}
+	return nums
+}
+
+func closestLineHint(content, needle string) string {
+	var firstLine string
+	for _, l := range strings.Split(needle, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			firstLine = t
+			break
+		}
+	}
+	if firstLine == "" {
+		return ""
+	}
+	for i, l := range strings.Split(content, "\n") {
+		if strings.TrimSpace(l) == firstLine {
+			return fmt.Sprintf(" (closest trimmed line match at L%d; inspect indentation/newlines)", i+1)
+		}
+	}
+	return ""
 }
 
 // Write writes content to a file on target (@compensable). Returns an undo
@@ -494,7 +740,7 @@ func (r *Runner) Ls(ctx context.Context, target *val.TargetVal, path string) (*v
 		}
 		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
-	v, ex, err := r.Exec(ctx, target, "ls -la -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly)
+	v, ex, err := r.Exec(ctx, target, "ls -la -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly, false)
 	if err != nil {
 		return nil, ex, err
 	}
@@ -574,7 +820,7 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 	namePat := filepath.Base(relPat)
 	cmd := fmt.Sprintf("find %s -name %s -printf '%%p\\t%%y\\t%%s\\n' 2>/dev/null || find %s -name %s",
 		shellQuote(root), shellQuote(namePat), shellQuote(root), shellQuote(namePat))
-	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly)
+	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly, false)
 	if err != nil {
 		return nil, ex, err
 	}
@@ -605,6 +851,186 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 				"size": &val.IntVal{V: 0},
 			})
 		}
+	}
+	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
+}
+
+// Grep searches files across target using Go regexp and returns a structured
+// Table(path, line, text) (@readonly). Zero matches returns an empty table with exit=0.
+func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searchPath, globPat string, before, after int) (*val.TableVal, *val.ExitVal, error) {
+	start := time.Now()
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, nil, fmt.Errorf("grep invalid regex %q: %v", pattern, err)
+	}
+	if searchPath == "" {
+		searchPath = "."
+	}
+	if before < 0 {
+		before = 0
+	}
+	if after < 0 {
+		after = 0
+	}
+	cols := []string{"path", "line", "text"}
+
+	if r.isPureLocal(target) {
+		walkRoot := resolveLocalPath(target, searchPath)
+		isAbsSearch := filepath.IsAbs(searchPath)
+		includeGit := strings.Contains(filepath.ToSlash(searchPath), ".git") || strings.Contains(filepath.ToSlash(globPat), ".git")
+		var rows []map[string]val.Value
+
+		searchFile := func(fullPath string) error {
+			info, err := os.Stat(fullPath)
+			if err != nil || info.IsDir() || info.Size() > 8*1024*1024 {
+				return nil
+			}
+			data, err := os.ReadFile(fullPath)
+			if err != nil {
+				return nil
+			}
+			// Skip binary files (NUL byte in first 512 bytes).
+			probe := data
+			if len(probe) > 512 {
+				probe = probe[:512]
+			}
+			if bytes.IndexByte(probe, 0) >= 0 {
+				return nil
+			}
+			lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+			if len(data) == 0 {
+				return nil
+			}
+			var matchIdx []int
+			for idx, l := range lines {
+				if re.MatchString(l) {
+					matchIdx = append(matchIdx, idx)
+				}
+			}
+			if len(matchIdx) == 0 {
+				return nil
+			}
+			displayPath := filepath.ToSlash(fullPath)
+			if !isAbsSearch && target.WorkDir != "" {
+				if rel, err := filepath.Rel(target.WorkDir, fullPath); err == nil {
+					displayPath = filepath.ToSlash(rel)
+				}
+			} else if !isAbsSearch && target.WorkDir == "" {
+				displayPath = filepath.ToSlash(fullPath)
+			}
+			included := make([]bool, len(lines))
+			for _, m := range matchIdx {
+				lo := m - before
+				if lo < 0 {
+					lo = 0
+				}
+				hi := m + after
+				if hi >= len(lines) {
+					hi = len(lines) - 1
+				}
+				for k := lo; k <= hi; k++ {
+					included[k] = true
+				}
+			}
+			for idx, keep := range included {
+				if !keep {
+					continue
+				}
+				rows = append(rows, map[string]val.Value{
+					"path": &val.StringVal{V: displayPath},
+					"line": &val.IntVal{V: int64(idx + 1)},
+					"text": &val.StringVal{V: lines[idx]},
+				})
+			}
+			return nil
+		}
+
+		info, err := os.Stat(walkRoot)
+		if err != nil {
+			return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, err
+		}
+		if !info.IsDir() {
+			_ = searchFile(walkRoot)
+		} else {
+			err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if d.IsDir() {
+					if !includeGit && d.Name() == ".git" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if globPat != "" {
+					rel, relErr := filepath.Rel(walkRoot, p)
+					relSlash := filepath.ToSlash(rel)
+					baseOk, _ := filepath.Match(globPat, d.Name())
+					if relErr != nil || (!baseOk && !matchDoubleStar(globPat, relSlash)) {
+						return nil
+					}
+				}
+				return searchFile(p)
+			})
+			if err != nil {
+				return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, err
+			}
+		}
+		dur := time.Since(start)
+		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
+	}
+
+	// Remote grep via grep -rnE (exit 1 on 0 matches normalized to empty table).
+	var flags []string
+	flags = append(flags, "-rnE", "--exclude-dir=.git", "-I")
+	if before > 0 {
+		flags = append(flags, fmt.Sprintf("-B%d", before))
+	}
+	if after > 0 {
+		flags = append(flags, fmt.Sprintf("-A%d", after))
+	}
+	if globPat != "" {
+		flags = append(flags, "--include="+shellQuote(globPat))
+	}
+	cmd := fmt.Sprintf("grep %s -- %s %s || true", strings.Join(flags, " "), shellQuote(pattern), shellQuote(searchPath))
+	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly, true)
+	if err != nil {
+		return nil, ex, err
+	}
+	lines := v.(*val.LinesVal)
+	var rows []map[string]val.Value
+	for _, l := range lines.Lines {
+		if l == "" || l == "--" {
+			continue
+		}
+		// Match `path:line:text` or context `path-line-text`.
+		sep := ":"
+		if !strings.Contains(l, ":") {
+			sep = "-"
+		}
+		parts := strings.SplitN(l, sep, 3)
+		if len(parts) == 3 {
+			ln, err := strconv.Atoi(parts[1])
+			if err == nil {
+				rows = append(rows, map[string]val.Value{
+					"path": &val.StringVal{V: parts[0]},
+					"line": &val.IntVal{V: int64(ln)},
+					"text": &val.StringVal{V: parts[2]},
+				})
+				continue
+			}
+		}
+		rows = append(rows, map[string]val.Value{
+			"path": &val.StringVal{V: searchPath},
+			"line": &val.IntVal{V: 0},
+			"text": &val.StringVal{V: l},
+		})
+	}
+	if ex != nil {
+		ex.Code = 0
 	}
 	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
 }

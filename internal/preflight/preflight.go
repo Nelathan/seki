@@ -42,16 +42,19 @@ var targetMethods = map[string]val.Kind{
 	"run":    val.KindRunningHandle,
 	"read":   val.KindLines,
 	"write":  val.KindExit,
+	"edit":   val.KindLines,
 	"ls":     val.KindTable,
 	"glob":   val.KindTable,
+	"grep":   val.KindTable,
 }
 
 var jobMethods = map[string]val.Kind{
-	"status":  val.KindRecord,
-	"tail":    val.KindLines,
-	"wait":    val.KindExit,
-	"inspect": val.KindRecord,
-	"kill":    val.KindExit,
+	"status":   val.KindRecord,
+	"tail":     val.KindLines,
+	"wait":     val.KindExit,
+	"wait_for": val.KindRecord,
+	"inspect":  val.KindRecord,
+	"kill":     val.KindExit,
 }
 
 var l3Methods = map[string]val.Kind{
@@ -70,9 +73,39 @@ var validPipeVerbs = map[string]bool{
 	"grep":    true,
 	"sort":    true,
 	"json":    true,
+	"jsonl":   true,
 	"lines":   true,
 	"unique":  true,
 	"reverse": true,
+}
+
+var targetMethodHints = map[string]string{
+	"search":  "grep",
+	"rg":      "grep",
+	"replace": "edit",
+	"patch":   "edit",
+	"find":    "glob",
+	"cat":     "read",
+	"dir":     "ls",
+}
+
+var pipeVerbHints = map[string]string{
+	"filter": "where",
+	"limit":  "head",
+	"take":   "head",
+	"len":    "count",
+	"wc":     "count",
+	"uniq":   "unique",
+	"sed":    "slice",
+	"lines_of": "lines",
+}
+
+var builtinHints = map[string]string{
+	"print": "emit",
+	"show":  "emit",
+	"bash":  "local().exec(...)",
+	"sh":    "local().exec(...)",
+	"cmd":   "local().exec(...)",
 }
 
 // Check runs sub-second static validation over a parsed cell against the
@@ -179,10 +212,14 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 			if ret, ok := targetMethods[e.Field]; ok {
 				return ret, nil
 			}
+			hint := ""
+			if sug, ok := targetMethodHints[e.Field]; ok {
+				hint = fmt.Sprintf(" (did you mean %q?)", sug)
+			}
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown Target method %q; valid methods: ct, docker, exec, run, read, write, ls, glob", e.Field),
+				Message: fmt.Sprintf("unknown Target method %q%s; valid methods: cd, ct, docker, exec, run, read, write, edit, ls, glob, grep", e.Field, hint),
 			}
 		}
 		if objKind == val.KindRunningHandle {
@@ -192,7 +229,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown RunningHandle method %q; valid methods: status, tail, wait, inspect, kill", e.Field),
+				Message: fmt.Sprintf("unknown RunningHandle method %q; valid methods: status, tail, wait, wait_for, inspect, kill", e.Field),
 			}
 		}
 		return "", nil
@@ -269,10 +306,14 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (
 					Message: fmt.Sprintf("handle %q is not callable; call a method like %s.exec(...) or pipe it with '|'", callee.Name, callee.Name),
 				}
 			}
+			hint := ""
+			if sug, ok := builtinHints[callee.Name]; ok {
+				hint = fmt.Sprintf(" (did you mean %s?)", sug)
+			}
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    call.Span,
-				Message: fmt.Sprintf("unknown function %q; run `seki guide` for built-in primitives", callee.Name),
+				Message: fmt.Sprintf("unknown function %q%s; run `seki guide` for built-in primitives", callee.Name, hint),
 			}
 		}
 		if callee.Name == "emit" {
@@ -352,6 +393,14 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (
 							}
 						}
 					}
+				case "allow_fail":
+					if _, ok := a.Value.(*lang.BoolLit); !ok {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    a.Span,
+							Message: "allow_fail must be Bool (true or false)",
+						}
+					}
 				}
 			}
 		}
@@ -368,10 +417,14 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 	}
 	for _, st := range pipe.Stages {
 		if !validPipeVerbs[st.Verb] {
+			hint := ""
+			if sug, ok := pipeVerbHints[st.Verb]; ok {
+				hint = fmt.Sprintf(" (did you mean %q?)", sug)
+			}
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    st.Span,
-				Message: fmt.Sprintf("unknown pipeline verb %q; valid verbs: %s", st.Verb, validVerbList()),
+				Message: fmt.Sprintf("unknown pipeline verb %q%s; valid verbs: %s", st.Verb, hint, validVerbList()),
 			}
 		}
 		switch st.Verb {
@@ -387,11 +440,11 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				return "", err
 			}
 		case "grep":
-			if len(st.Args) < 1 || len(st.Args) > 2 {
+			if len(st.Args) < 1 || len(st.Args) > 5 {
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Span,
-					Message: "grep requires a pattern string (and optional numbered=true), e.g. `| grep \"ERROR\"`",
+					Message: "grep requires a pattern string (and optional numbered=true, context=N, before=N, after=N), e.g. `| grep \"ERROR\" context=2`",
 				}
 			}
 			for _, a := range st.Args {
@@ -455,6 +508,8 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 			curKind = val.KindTable
 		case "json":
 			curKind = val.KindJson
+		case "jsonl":
+			curKind = val.KindTable
 		case "lines":
 			curKind = val.KindLines
 		case "sort", "unique", "reverse":
@@ -465,5 +520,5 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 }
 
 func validVerbList() string {
-	return strings.Join([]string{"where", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "lines", "unique", "reverse"}, ", ")
+	return strings.Join([]string{"where", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse"}, ", ")
 }
