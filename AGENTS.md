@@ -10,6 +10,8 @@ Operating contract for agents in the `seki` repo.
   mechanism.
 - `docs/RATIONALE.md` — lineage, design philosophy, token economics, and v0.1
   build discipline.
+- @docs/PLAN.md — grouped open design questions. Read before proposing
+  architecture or writing runtime code; remove closed questions as they settle.
 
 ## Engineering discipline
 
