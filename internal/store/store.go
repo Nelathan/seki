@@ -65,6 +65,9 @@ type CompactionRecord struct {
 type SessionStore struct {
 	mu          sync.RWMutex
 	ID          string
+	dir         string
+	spillBytes  int
+	spillRefs   map[string]string
 	handles     map[string]*HandleEntry
 	handleOrder []string
 	recipes     map[string]*RecipeEntry
@@ -77,9 +80,10 @@ type SessionStore struct {
 
 func NewSessionStore(id string) *SessionStore {
 	return &SessionStore{
-		ID:      id,
-		handles: make(map[string]*HandleEntry),
-		recipes: make(map[string]*RecipeEntry),
+		ID:        id,
+		spillRefs: make(map[string]string),
+		handles:   make(map[string]*HandleEntry),
+		recipes:   make(map[string]*RecipeEntry),
 	}
 }
 

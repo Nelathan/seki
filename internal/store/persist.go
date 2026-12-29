@@ -1,0 +1,572 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/Nelathan/seki/internal/lang"
+	"github.com/Nelathan/seki/internal/val"
+)
+
+const DefaultSpillBytes = 256 * 1024 // 256 KB
+const DefaultSessionTTL = 7 * 24 * time.Hour
+
+var safeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// SafeSessionDirName maps an arbitrary session ID to a safe directory name.
+func SafeSessionDirName(id string) string {
+	if id == "" {
+		return "default"
+	}
+	clean := safeIDRe.ReplaceAllString(id, "_")
+	if clean == "" || clean == "." || clean == ".." {
+		return "default"
+	}
+	return clean
+}
+
+type sessionSnapshot struct {
+	Version     int                `json:"version"`
+	ID          string             `json:"id"`
+	UpdatedAt   time.Time          `json:"updated_at"`
+	NextAutoID  int                `json:"next_auto_id"`
+	Handles     []persistedHandle  `json:"handles"`
+	Recipes     []persistedRecipe  `json:"recipes,omitempty"`
+	Effects     []EffectEntry      `json:"effects,omitempty"`
+	Turns       []TurnRecord       `json:"turns,omitempty"`
+	Compactions []CompactionRecord `json:"compactions,omitempty"`
+}
+
+type persistedHandle struct {
+	Name       string          `json:"name"`
+	Value      encodedValue    `json:"value"`
+	Exit       *persistedExit  `json:"exit,omitempty"`
+	DurationNs int64           `json:"duration_ns"`
+	Effect     val.EffectClass `json:"effect"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+type persistedExit struct {
+	Code       int             `json:"code"`
+	DurationNs int64           `json:"duration_ns"`
+	Effect     val.EffectClass `json:"effect"`
+	TimedOut   bool            `json:"timed_out,omitempty"`
+}
+
+type persistedRecipe struct {
+	Name      string    `json:"name"`
+	Source    string    `json:"source"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type spilledLinesPayload struct {
+	Lines      []string `json:"lines"`
+	Bytes      int      `json:"bytes"`
+	HasStreams bool     `json:"has_streams,omitempty"`
+	Stdout     []string `json:"stdout,omitempty"`
+	Stderr     []string `json:"stderr,omitempty"`
+}
+
+type encodedValue struct {
+	Kind       val.Kind                  `json:"kind"`
+	SpillFile  string                    `json:"spill_file,omitempty"`
+	DataB64    string                    `json:"data_b64,omitempty"`
+	Lines      []string                  `json:"lines,omitempty"`
+	Bytes      int                       `json:"bytes,omitempty"`
+	HasStreams bool                      `json:"has_streams,omitempty"`
+	Stdout     []string                  `json:"stdout,omitempty"`
+	Stderr     []string                  `json:"stderr,omitempty"`
+	Columns    []string                  `json:"columns,omitempty"`
+	Rows       []map[string]encodedValue `json:"rows,omitempty"`
+	Order      []string                  `json:"order,omitempty"`
+	Fields     map[string]encodedValue   `json:"fields,omitempty"`
+	RawJson    string                    `json:"raw_json,omitempty"`
+	Exit       *persistedExit            `json:"exit,omitempty"`
+	JobID      string                    `json:"job_id,omitempty"`
+	JobCmd     string                    `json:"job_cmd,omitempty"`
+	JobTarget  string                    `json:"job_target,omitempty"`
+	JobStatus  string                    `json:"job_status,omitempty"`
+	Hops       []val.TargetHop           `json:"hops,omitempty"`
+	WorkDir    string                    `json:"work_dir,omitempty"`
+	Str        string                    `json:"str,omitempty"`
+	Int        int64                     `json:"int,omitempty"`
+	Float      float64                   `json:"float,omitempty"`
+	Bool       bool                      `json:"bool,omitempty"`
+	Items      []encodedValue            `json:"items,omitempty"`
+}
+
+// OpenSessionStore creates or reloads a disk-backed SessionStore under dir.
+// Large Lines/Blob handles (>= spillBytes) are content-addressed under dir/blobs/.
+func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
+	if spillBytes <= 0 {
+		spillBytes = DefaultSpillBytes
+	}
+	st := NewSessionStore(id)
+	st.dir = dir
+	st.spillBytes = spillBytes
+
+	snapPath := filepath.Join(dir, "session.json")
+	raw, err := os.ReadFile(snapPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return st, nil
+		}
+		return nil, err
+	}
+
+	var snap sessionSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, fmt.Errorf("corrupt session snapshot %s: %w", snapPath, err)
+	}
+	st.nextAutoID = snap.NextAutoID
+	st.effects = append([]EffectEntry(nil), snap.Effects...)
+	st.turns = append([]TurnRecord(nil), snap.Turns...)
+	st.compactions = append([]CompactionRecord(nil), snap.Compactions...)
+
+	blobsDir := filepath.Join(dir, "blobs")
+	for _, ph := range snap.Handles {
+		v, err := decodeValue(ph.Value, blobsDir)
+		if err != nil {
+			return nil, fmt.Errorf("restore handle %q: %w", ph.Name, err)
+		}
+		var ex *val.ExitVal
+		if ph.Exit != nil {
+			ex = &val.ExitVal{
+				Code:     ph.Exit.Code,
+				Duration: time.Duration(ph.Exit.DurationNs),
+				Effect:   ph.Exit.Effect,
+				TimedOut: ph.Exit.TimedOut,
+			}
+		}
+		st.handles[ph.Name] = &HandleEntry{
+			Name:      ph.Name,
+			Value:     v,
+			Exit:      ex,
+			Duration:  time.Duration(ph.DurationNs),
+			Effect:    ph.Effect,
+			CreatedAt: ph.CreatedAt,
+		}
+		st.handleOrder = append(st.handleOrder, ph.Name)
+		if ph.Value.SpillFile != "" {
+			st.spillRefs[ph.Name] = ph.Value.SpillFile
+		}
+	}
+
+	for _, pr := range snap.Recipes {
+		cell, err := lang.ParseCell(pr.Source)
+		if err != nil || len(cell.Stmts) != 1 {
+			return nil, fmt.Errorf("restore recipe %q: invalid stored source", pr.Name)
+		}
+		fnStmt, ok := cell.Stmts[0].(*lang.FnStmt)
+		if !ok {
+			return nil, fmt.Errorf("restore recipe %q: expected fn statement", pr.Name)
+		}
+		st.recipes[pr.Name] = &RecipeEntry{
+			Name:      fnStmt.Name,
+			Params:    fnStmt.Params,
+			Body:      fnStmt.Body,
+			Source:    pr.Source,
+			CreatedAt: pr.CreatedAt,
+		}
+		st.recipeOrder = append(st.recipeOrder, pr.Name)
+	}
+
+	return st, nil
+}
+
+// Save atomically persists the session snapshot and spills large handles to blobs/.
+func (s *SessionStore) Save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	blobsDir := filepath.Join(s.dir, "blobs")
+
+	snap := sessionSnapshot{
+		Version:     1,
+		ID:          s.ID,
+		UpdatedAt:   time.Now().UTC(),
+		NextAutoID:  s.nextAutoID,
+		Handles:     make([]persistedHandle, 0, len(s.handleOrder)),
+		Recipes:     make([]persistedRecipe, 0, len(s.recipeOrder)),
+		Effects:     s.effects,
+		Turns:       s.turns,
+		Compactions: s.compactions,
+	}
+
+	for _, name := range s.handleOrder {
+		h := s.handles[name]
+		ev, spillFile, err := encodeValue(h.Value, blobsDir, s.spillBytes, s.spillRefs[name])
+		if err != nil {
+			return fmt.Errorf("persist handle %q: %w", name, err)
+		}
+		if spillFile != "" {
+			s.spillRefs[name] = spillFile
+		}
+		var ex *persistedExit
+		if h.Exit != nil {
+			ex = &persistedExit{
+				Code:       h.Exit.Code,
+				DurationNs: int64(h.Exit.Duration),
+				Effect:     h.Exit.Effect,
+				TimedOut:   h.Exit.TimedOut,
+			}
+		}
+		snap.Handles = append(snap.Handles, persistedHandle{
+			Name:       h.Name,
+			Value:      ev,
+			Exit:       ex,
+			DurationNs: int64(h.Duration),
+			Effect:     h.Effect,
+			CreatedAt:  h.CreatedAt,
+		})
+	}
+
+	for _, name := range s.recipeOrder {
+		r := s.recipes[name]
+		snap.Recipes = append(snap.Recipes, persistedRecipe{
+			Name:      r.Name,
+			Source:    r.Source,
+			CreatedAt: r.CreatedAt,
+		})
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+
+	tmpPath := filepath.Join(s.dir, "session.json.tmp")
+	finalPath := filepath.Join(s.dir, "session.json")
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, finalPath)
+}
+
+func writeSpillBlob(blobsDir, ext string, payload []byte) (string, error) {
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	fileName := hex.EncodeToString(sum[:16]) + ext
+	fullPath := filepath.Join(blobsDir, fileName)
+	if _, err := os.Stat(fullPath); err == nil {
+		return fileName, nil
+	}
+	tmpPath := fullPath + ".tmp"
+	if err := os.WriteFile(tmpPath, payload, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return fileName, nil
+}
+
+func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill string) (encodedValue, string, error) {
+	if v == nil {
+		return encodedValue{Kind: val.KindNone}, "", nil
+	}
+	switch x := v.(type) {
+	case *val.BlobVal:
+		if spillBytes > 0 && len(x.Data) >= spillBytes && blobsDir != "" {
+			if existingSpill != "" {
+				if _, err := os.Stat(filepath.Join(blobsDir, existingSpill)); err == nil {
+					return encodedValue{Kind: val.KindBlob, SpillFile: existingSpill, Bytes: len(x.Data)}, existingSpill, nil
+				}
+			}
+			sf, err := writeSpillBlob(blobsDir, ".bin", x.Data)
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			return encodedValue{Kind: val.KindBlob, SpillFile: sf, Bytes: len(x.Data)}, sf, nil
+		}
+		return encodedValue{Kind: val.KindBlob, DataB64: base64.StdEncoding.EncodeToString(x.Data), Bytes: len(x.Data)}, "", nil
+
+	case *val.LinesVal:
+		if spillBytes > 0 && x.Bytes >= spillBytes && blobsDir != "" {
+			if existingSpill != "" {
+				if _, err := os.Stat(filepath.Join(blobsDir, existingSpill)); err == nil {
+					return encodedValue{Kind: val.KindLines, SpillFile: existingSpill, Bytes: x.Bytes}, existingSpill, nil
+				}
+			}
+			raw, err := json.Marshal(spilledLinesPayload{
+				Lines:      x.Lines,
+				Bytes:      x.Bytes,
+				HasStreams: x.HasStreams,
+				Stdout:     x.Stdout,
+				Stderr:     x.Stderr,
+			})
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			sf, err := writeSpillBlob(blobsDir, ".lines.json", raw)
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			return encodedValue{Kind: val.KindLines, SpillFile: sf, Bytes: x.Bytes}, sf, nil
+		}
+		return encodedValue{
+			Kind:       val.KindLines,
+			Lines:      x.Lines,
+			Bytes:      x.Bytes,
+			HasStreams: x.HasStreams,
+			Stdout:     x.Stdout,
+			Stderr:     x.Stderr,
+		}, "", nil
+
+	case *val.TableVal:
+		rows := make([]map[string]encodedValue, len(x.Rows))
+		for i, r := range x.Rows {
+			er := make(map[string]encodedValue, len(r))
+			for k, cell := range r {
+				ev, _, err := encodeValue(cell, "", 0, "")
+				if err != nil {
+					return encodedValue{}, "", err
+				}
+				er[k] = ev
+			}
+			rows[i] = er
+		}
+		return encodedValue{Kind: val.KindTable, Columns: x.Columns, Rows: rows}, "", nil
+
+	case *val.RecordVal:
+		fields := make(map[string]encodedValue, len(x.Fields))
+		for k, fv := range x.Fields {
+			ev, _, err := encodeValue(fv, "", 0, "")
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			fields[k] = ev
+		}
+		return encodedValue{Kind: val.KindRecord, Order: x.Order, Fields: fields}, "", nil
+
+	case *val.JsonVal:
+		return encodedValue{Kind: val.KindJson, RawJson: string(x.Raw)}, "", nil
+
+	case *val.ExitVal:
+		return encodedValue{
+			Kind: val.KindExit,
+			Exit: &persistedExit{
+				Code:       x.Code,
+				DurationNs: int64(x.Duration),
+				Effect:     x.Effect,
+				TimedOut:   x.TimedOut,
+			},
+		}, "", nil
+
+	case *val.RunningHandleVal:
+		return encodedValue{
+			Kind:      val.KindRunningHandle,
+			JobID:     x.ID,
+			JobCmd:    x.Cmd,
+			JobTarget: x.TargetDesc,
+			JobStatus: x.Status,
+		}, "", nil
+
+	case *val.TargetVal:
+		return encodedValue{Kind: val.KindTarget, Hops: x.Hops, WorkDir: x.WorkDir}, "", nil
+
+	case *val.StringVal:
+		return encodedValue{Kind: val.KindString, Str: x.V}, "", nil
+	case *val.IntVal:
+		return encodedValue{Kind: val.KindInt, Int: x.V}, "", nil
+	case *val.FloatVal:
+		return encodedValue{Kind: val.KindFloat, Float: x.V}, "", nil
+	case *val.BoolVal:
+		return encodedValue{Kind: val.KindBool, Bool: x.V}, "", nil
+	case *val.ListVal:
+		items := make([]encodedValue, len(x.Items))
+		for i, it := range x.Items {
+			ev, _, err := encodeValue(it, "", 0, "")
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			items[i] = ev
+		}
+		return encodedValue{Kind: val.KindList, Items: items}, "", nil
+	case *val.NoneVal:
+		return encodedValue{Kind: val.KindNone}, "", nil
+	default:
+		return encodedValue{}, "", fmt.Errorf("unsupported value kind %s", v.Kind())
+	}
+}
+
+func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
+	switch ev.Kind {
+	case val.KindBlob:
+		if ev.SpillFile != "" {
+			data, err := os.ReadFile(filepath.Join(blobsDir, filepath.Base(ev.SpillFile)))
+			if err != nil {
+				return nil, err
+			}
+			return &val.BlobVal{Data: data}, nil
+		}
+		data, err := base64.StdEncoding.DecodeString(ev.DataB64)
+		if err != nil {
+			return nil, err
+		}
+		return &val.BlobVal{Data: data}, nil
+
+	case val.KindLines:
+		if ev.SpillFile != "" {
+			raw, err := os.ReadFile(filepath.Join(blobsDir, filepath.Base(ev.SpillFile)))
+			if err != nil {
+				return nil, err
+			}
+			var p spilledLinesPayload
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			return &val.LinesVal{
+				Lines:      p.Lines,
+				Bytes:      p.Bytes,
+				HasStreams: p.HasStreams,
+				Stdout:     p.Stdout,
+				Stderr:     p.Stderr,
+			}, nil
+		}
+		return &val.LinesVal{
+			Lines:      ev.Lines,
+			Bytes:      ev.Bytes,
+			HasStreams: ev.HasStreams,
+			Stdout:     ev.Stdout,
+			Stderr:     ev.Stderr,
+		}, nil
+
+	case val.KindTable:
+		rows := make([]map[string]val.Value, len(ev.Rows))
+		for i, er := range ev.Rows {
+			r := make(map[string]val.Value, len(er))
+			for k, cell := range er {
+				dv, err := decodeValue(cell, blobsDir)
+				if err != nil {
+					return nil, err
+				}
+				r[k] = dv
+			}
+			rows[i] = r
+		}
+		return &val.TableVal{Columns: ev.Columns, Rows: rows}, nil
+
+	case val.KindRecord:
+		fields := make(map[string]val.Value, len(ev.Fields))
+		for k, fv := range ev.Fields {
+			dv, err := decodeValue(fv, blobsDir)
+			if err != nil {
+				return nil, err
+			}
+			fields[k] = dv
+		}
+		return val.NewRecord(ev.Order, fields), nil
+
+	case val.KindJson:
+		return val.NewJson([]byte(ev.RawJson))
+
+	case val.KindExit:
+		if ev.Exit == nil {
+			return &val.ExitVal{}, nil
+		}
+		return &val.ExitVal{
+			Code:     ev.Exit.Code,
+			Duration: time.Duration(ev.Exit.DurationNs),
+			Effect:   ev.Exit.Effect,
+			TimedOut: ev.Exit.TimedOut,
+		}, nil
+
+	case val.KindRunningHandle:
+		status := ev.JobStatus
+		if status == "running" {
+			status = "lost_on_restart"
+		}
+		return &val.RunningHandleVal{
+			ID:         ev.JobID,
+			Cmd:        ev.JobCmd,
+			TargetDesc: ev.JobTarget,
+			Status:     status,
+		}, nil
+
+	case val.KindTarget:
+		return &val.TargetVal{Hops: ev.Hops, WorkDir: ev.WorkDir}, nil
+
+	case val.KindString:
+		return &val.StringVal{V: ev.Str}, nil
+	case val.KindInt:
+		return &val.IntVal{V: ev.Int}, nil
+	case val.KindFloat:
+		return &val.FloatVal{V: ev.Float}, nil
+	case val.KindBool:
+		return &val.BoolVal{V: ev.Bool}, nil
+	case val.KindList:
+		items := make([]val.Value, len(ev.Items))
+		for i, it := range ev.Items {
+			dv, err := decodeValue(it, blobsDir)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = dv
+		}
+		return &val.ListVal{Items: items}, nil
+	case val.KindNone, "":
+		return &val.NoneVal{}, nil
+	default:
+		return nil, fmt.Errorf("unknown persisted value kind %q", ev.Kind)
+	}
+}
+
+// PruneExpiredSessions removes persisted session directories whose last update
+// is older than ttl. A non-positive ttl disables pruning.
+func PruneExpiredSessions(sessionsRoot string, ttl time.Duration) (int, error) {
+	if ttl <= 0 {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(sessionsRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	cutoff := time.Now().UTC().Add(-ttl)
+	removed := 0
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		sessDir := filepath.Join(sessionsRoot, ent.Name())
+		snapPath := filepath.Join(sessDir, "session.json")
+		updatedAt := time.Time{}
+		if raw, err := os.ReadFile(snapPath); err == nil {
+			var header struct {
+				UpdatedAt time.Time `json:"updated_at"`
+			}
+			if json.Unmarshal(raw, &header) == nil && !header.UpdatedAt.IsZero() {
+				updatedAt = header.UpdatedAt
+			}
+		}
+		if updatedAt.IsZero() {
+			if info, err := ent.Info(); err == nil {
+				updatedAt = info.ModTime().UTC()
+			}
+		}
+		if !updatedAt.IsZero() && updatedAt.Before(cutoff) {
+			if err := os.RemoveAll(sessDir); err == nil {
+				removed++
+			}
+		}
+	}
+	return removed, nil
+}

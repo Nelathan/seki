@@ -11,6 +11,7 @@ import (
 	osExec "os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -62,9 +63,11 @@ type session struct {
 
 // Server is the persistent seki daemon owning sessions, L2/L3 stores, and jobs.
 type Server struct {
-	SockPath string
-	StateDir string
-	runner   *exec.Runner
+	SockPath   string
+	StateDir   string
+	SpillBytes int
+	SessionTTL time.Duration
+	runner     *exec.Runner
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -92,13 +95,33 @@ func DefaultSockPath() string {
 }
 
 func NewServer(sockPath, stateDir string) *Server {
-	return &Server{
-		SockPath: sockPath,
-		StateDir: stateDir,
-		runner:   exec.NewRunner(stateDir),
-		sessions: make(map[string]*session),
-		shutdown: make(chan struct{}),
+	spill := store.DefaultSpillBytes
+	if v := os.Getenv("SEKI_SPILL_BYTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			spill = n
+		}
 	}
+	ttl := store.DefaultSessionTTL
+	if v := os.Getenv("SEKI_SESSION_TTL"); v != "" {
+		if v == "0" {
+			ttl = 0
+		} else if d, err := time.ParseDuration(v); err == nil {
+			ttl = d
+		}
+	}
+	return &Server{
+		SockPath:   sockPath,
+		StateDir:   stateDir,
+		SpillBytes: spill,
+		SessionTTL: ttl,
+		runner:     exec.NewRunner(stateDir),
+		sessions:   make(map[string]*session),
+		shutdown:   make(chan struct{}),
+	}
+}
+
+func (s *Server) sessionsRoot() string {
+	return filepath.Join(s.StateDir, "sessions")
 }
 
 func (s *Server) getOrCreateSession(id string) *session {
@@ -110,7 +133,17 @@ func (s *Server) getOrCreateSession(id string) *session {
 	if sess, ok := s.sessions[id]; ok {
 		return sess
 	}
-	st := store.NewSessionStore(id)
+	var st *store.SessionStore
+	if s.StateDir != "" {
+		sessDir := filepath.Join(s.sessionsRoot(), store.SafeSessionDirName(id))
+		loaded, err := store.OpenSessionStore(id, sessDir, s.SpillBytes)
+		if err == nil {
+			st = loaded
+		}
+	}
+	if st == nil {
+		st = store.NewSessionStore(id)
+	}
 	sess := &session{
 		store: st,
 		eval:  eval.New(st, s.runner),
@@ -122,6 +155,9 @@ func (s *Server) getOrCreateSession(id string) *session {
 func (s *Server) Serve(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(s.SockPath), 0o700); err != nil {
 		return err
+	}
+	if s.StateDir != "" && s.SessionTTL > 0 {
+		_, _ = store.PruneExpiredSessions(s.sessionsRoot(), s.SessionTTL)
 	}
 	// Remove stale socket if no live daemon answers.
 	if _, err := os.Stat(s.SockPath); err == nil {
@@ -227,6 +263,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request) Response {
 		sess := s.getOrCreateSession(req.Session)
 		sess.mu.Lock()
 		res := sess.eval.EvalCellWithCwd(ctx, req.Cell, req.Cwd)
+		_ = sess.store.Save()
 		sess.mu.Unlock()
 
 		resp := Response{
