@@ -7,42 +7,123 @@ real systems.**
 memory) and *checkpoint / barrier* (sub-second preflight checks and explicit
 effect boundaries).
 
-`seki` is an execution and memory substrate, not a general-purpose language or
-human interactive shell. It treats **KV-cache stability**, **immutable data
-handles**, and **failure salvage** as first-class invariants:
+`seki` is a standalone Go daemon and expression runtime, not a general-purpose
+programming language or human interactive shell. It replaces stateless `bash` +
+20-tool JSON schemas with a single typed REPL designed around **KV-cache
+stability**, **immutable data handles**, and **roll-forward failure salvage**.
 
-- **Data Plane ≠ Attention Plane:** Commands bind immutable, typed handles in
-  working memory (L2) and return a one-line metadata receipt to active context
-  (L1). Data enters L1 only through explicit, capped `emit(...)` projections.
+## Why seki
+
+- **Data Plane ≠ Attention Plane:** Commands bind immutable, typed handles
+  (`Lines`, `Table`, `Record`, `Json`, `RunningHandle`, `Target`) in working
+  memory (L2) and return a one-line metadata receipt to active context (L1).
+  Data enters L1 only through explicit, byte-capped `emit(...)` projections.
 - **Roll-Forward, Never Fake Rollback:** L2 handles are immutable; external
-  effects are tagged honestly (`@readonly`, `@compensable`, `@irreversible`) in
-  an append-only `effect_log`. Failures salvage every prior handle so retries
-  roll forward with state intact.
-- **Append-Only L1 & Cold L3:** Active context stays append-only during work to
-  preserve prefix KV-caching, with explicit chapter-end compaction into an
-  immutable L3 archive.
-- **Typed Capabilities & Cache-Aware Sub-Agents:** Remote hosts, containers,
-  and background jobs are session-bound handles (`ssh("pve").ct(104).docker("app")`),
-  and sub-agents (`fork`, `creature`, `recall`) return a split channel: a short
-  L1 narrative paired with a pass-by-reference L2 export struct.
-- **Agent-Gated DX:** When an agent misuses a primitive or misreads an error,
-  the fix belongs in the grammar, preflight checker, or diagnostic — not in a
-  longer system prompt.
+  mutations are logged honestly (`@readonly`, `@compensable`, `@irreversible`)
+  in an append-only `effect_log`. When step `k` fails, handles `1..k-1` (plus
+  any non-zero command output) are salvaged so the agent rolls forward without
+  re-fetching completed work.
+- **Typed Capabilities Over Nested Quoting:** Local directories, multiplexed
+  SSH hosts, Proxmox containers, Docker containers, and background jobs compose
+  as session-bound handles (`ssh("pve").ct(104).docker("app")`) with zero shell
+  escaping layers.
+- **Agent-Gated DX:** The entire language fits in one ~1,300-token `seki guide`
+  call. Every cell passes sub-second static preflight with single-fix
+  diagnostics before any mutating statement executes.
+
+## Example
+
+One cell searches a 1,500-line log, greps across Go files, runs a failing test
+suite without aborting, and projects only the relevant rows into L1:
+
+```text
+host   = local()
+logs   = host.read("logs/events.jsonl") | jsonl | where level != "INFO"
+hits   = host.grep("ExpiresAt", path="pkg", glob="*.go")
+test1  = host.exec("go test ./...", effect="@readonly", allow_fail=true)
+
+emit(logs)
+emit(hits)
+emit(test1)
+```
+
+Only 1-line receipts and explicit `emit(...)` projections enter L1:
+
+```text
+host: Target(local @ /path/to/repo) | exit=0 | 0us | @readonly
+logs: Table(2 rows, 4 cols) | exit=0 | 1ms | @readonly
+hits: Table(3 rows, 3 cols) | exit=0 | 70us | @readonly
+test1: Lines(7 lines, 273 B) | exit=1 | 140ms | @readonly
+--- emit: logs ---
+...
+```
+
+Surgical, atomic multi-hunk edits work across local or remote targets and
+return a compact diff handle:
+
+```text
+diff = host.edit("pkg/cache/cache.go", [
+  { old: "time.Now().Add(-s.ttl)", new: "time.Now().Add(s.ttl)" },
+  { old: "return len(s.entries)",  new: "return s.activeLen()" }
+])
+emit(diff)
+```
+
+## Quickstart
+
+Requires Go `>=1.24` (zero external dependencies).
+
+```bash
+# Build and install
+go build -o ~/.local/bin/seki ./cmd/seki
+
+# Print the self-describing language & runtime guide (~1,300 tokens)
+seki guide
+
+# Evaluate cells against a persistent session (auto-starts the daemon)
+seki eval --session demo 'host = local(); files = host.glob("**/*.go"); emit(files | head 5)'
+
+# Reuse bound L2 handles across subsequent turns
+seki eval --session demo 'emit(files | sort size desc | head 3)'
+
+# Inspect sessions or stop the daemon
+seki sessions
+seki stop
+```
+
+### Use with `pi`
+
+`clients/pi/seki.ts` is a thin extension for
+[`pi`](https://github.com/badlogic/pi-mono) that replaces the default
+`bash`/`read`/`write`/`edit` toolset with a single `seki` tool backed by the
+standalone daemon, injects `seki guide` into the KV-cache-stable system prompt,
+and wires `@irreversible` confirmation prompts. See
+[`clients/pi/README.md`](clients/pi/README.md) for setup.
+
+## Architecture
+
+| Component | Path | Responsibility |
+|---|---|---|
+| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `eval`, `daemon`, `sessions`, `stop` |
+| Daemon | [`internal/daemon/`](internal/daemon/daemon.go) | Persistent Unix-socket JSON-RPC server (`~/.seki/daemon.sock`) with per-request `cwd` |
+| Language & Preflight | [`internal/lang/`](internal/lang/parser.go), [`internal/preflight/`](internal/preflight/preflight.go) | Lexer (multiline/raw strings, negative indices), Pratt parser, static validator |
+| Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles, typed pipelines, roll-forward salvage, `effect_log`, L3 archive |
+| Execution Plane | [`internal/exec/`](internal/exec/runner.go) | Composable `local`/`ssh`/`ct`/`docker` targets, `edit`/`grep`/`glob`, supervised `RunningHandle` jobs (`wait_for`, `tail`, `kill`) |
+| `pi` Client | [`clients/pi/`](clients/pi/seki.ts) | Thin TypeScript extension hiding classic tools behind `seki` |
 
 ## Status
 
-Early runnable `v0.1` Go core + `pi` client extension:
+Runnable `v0.1` standalone Go core + `pi` client extension.
 
-- Standalone Go daemon, CLI (`seki guide`, `seki eval`, `seki daemon`, `seki sessions`, `seki stop`), Pratt parser, static preflight checker, immutable L2 handle table, append-only `effect_log` & L3 cold history, composable `local`/`ssh`/`ct`/`docker` targets, and supervised `RunningHandle` jobs.
-- Thin [`pi`](clients/pi/README.md) extension (`clients/pi/seki.ts`) exposing `seki` as the sole active tool.
-- Sub-agents (`fork`, `creature`, `recall`), L2 disk spill/TTL, and L3 indexing (`OptMem` vs. `bili`-style) remain open in [`docs/PLAN.md`](docs/PLAN.md).
+- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles, typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `json`, `jsonl`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, L3 `zoom`/`search`/`compact`, composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`), and the `pi` extension.
+- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`), L3 indexing (`OptMem` vs. `bili`-style), and L2 disk spill/TTL.
 
 ## Docs
 
-- [`docs/SPEC.md`](docs/SPEC.md) — authoritative v0.1 architecture, types,
-  effect classes, sub-agent primitives, and runtime contract.
-- [`docs/RATIONALE.md`](docs/RATIONALE.md) — lineage, design philosophy,
-  token economics, end-to-end walkthrough, and v0.1 build discipline.
+- [`docs/SPEC.md`](docs/SPEC.md) — authoritative v0.1 language and runtime contract.
+- [`docs/RATIONALE.md`](docs/RATIONALE.md) — lineage, design philosophy, token economics, and build discipline.
+- [`docs/PLAN.md`](docs/PLAN.md) — open design questions.
+- [`clients/pi/README.md`](clients/pi/README.md) — `pi` extension setup and commands.
 
 ## License
 

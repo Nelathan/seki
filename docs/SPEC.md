@@ -19,34 +19,44 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 
 | Layer | Role | Mutability & Retention |
 |---|---|---|
-| **L1 — Attention** | Active prompt / message stream | Append-only until explicit `compact(...)`. Optimized for prefix KV-cache hit rate. |
-| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) | Append-only bindings per session/agent. Survives L1 compaction and `recall` (TTL-backed on disk/daemon). |
-| **L3 — Cold History** | Append-only event log + indexed chapter summaries | Immutable archive. Queried lazily via `l3.zoom(range)` or `l3.search(pattern)` without mutating L1. |
-| **Execution Plane** | Persistent local/remote daemon (Rex-style) | Owns multiplexed transports, background jobs, PTYs, and structured exit/status metadata. Survives disconnects and `SIGINT`. |
+| **L1 — Attention** | Active prompt / message stream (owned by the host client) | Append-only until explicit `compact(...)`. Optimized for prefix KV-cache hit rate. |
+| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) | Append-only bindings per session in the `seki` daemon. Survives L1 compaction. |
+| **L3 — Cold History** | Append-only turn log + compaction records | Immutable archive. Queried lazily via `l3.zoom(from, to)` or `l3.search(pattern)` without mutating L1. |
+| **Execution Plane** | Persistent Unix-socket Go daemon (`seki daemon`) | Owns sessions, multiplexed SSH transports, background jobs, and structured exit/status metadata. Survives client disconnects and `SIGINT`. |
 
 ---
 
-## 3. Data Model & Pipeline Semantics
+## 3. Data Model, Literals & Pipeline Semantics
 
-### Core Types
-`Blob` (raw bytes) | `Lines` (indexed text) | `Table` (columnar records) | `Record` (key-value map) | `Json` | `Exit` (status, duration, effect class) | `RunningHandle` (live background job) | `Target` (execution capability)
+### Core Types & Literals
+* **Handle types:** `Blob` (raw bytes) | `Lines` (indexed text) | `Table` (columnar records) | `Record` (key-value map) | `Json` | `Exit` (status, duration, effect class) | `RunningHandle` (live background job) | `Target` (execution capability)
+* **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `None`, `List [...]`, `Record { k: v }`.
+* **Field, index & slice access (0-based half-open; negative indices supported):**
+  `rec.field`, `rec["key"]`, `lines[0]`, `lines[-1]`, `lines[10:30]`, `lines[-20:]`, `tbl[0:5]`.
 
 ### L1 Receipt Format
 Every handle-producing expression returns a single receipt line to L1 unless explicitly projected:
 ```text
 h1: Lines(4,820 lines, 312 KB) | exit=0 | 140ms | @readonly
 ```
+Rebinding an existing handle name fails static preflight; handles are strictly immutable.
 
 ### Expressions & Failable Chaining
-* **Immutable pipelines (Nushell-style):**
+* **Immutable pipelines (Nushell-style; both `| tail 20` and `| tail(20)` are accepted):**
   ```text
   h2 = h1 | where line contains "OOM" | tail 20
   ```
+  Supported verbs:
+  * `where <field> <op> <val>` (`contains`, `not contains`, `matches`, `not matches`, `==`, `!=`, `<`, `<=`, `>`, `>=`; use `line` for `Lines`)
+  * `grep <regex> [numbered=true] [context=N] [before=N] [after=N]`
+  * `nl` (1-based line numbers), `head [N]`, `tail [N]`, `slice <start> [end]`
+  * `select col1, col2`, `sort [col] [desc]`, `count`, `json`, `jsonl`, `lines`, `unique`, `reverse`
 * **Failable chaining (Verse `?`):** Short-circuiting fallbacks replace `try/except` boilerplate:
   ```text
   cfg = app.read("/etc/app.toml") ? app.read("/etc/app.default.toml") ? fail("no config found")
   ```
-* **Explicit L1 Projection:** Data only enters the attention window via `emit(expr, max_bytes=4096)`. Oversized projections are rejected at preflight with a 1-line size/slice diagnostic.
+* **Explicit L1 Projection:** Data enters the attention window only via `emit(expr, max_bytes=4096)` (hard cap `65536`). Oversized projections on bound handles are rejected at preflight (and on computed expressions at runtime) with a 1-line size/slice diagnostic.
+* **Inspection helpers:** `handles()` returns a `Table` of bound L2 handles; `effects()` returns the append-only `effect_log` `Table`; `preview(template, bind={...})` renders `@readonly` template strings.
 
 ---
 
@@ -56,14 +66,15 @@ Every callable declares exactly one honest effect class. There is no `@transacti
 
 | Class | Meaning | Runtime Behavior |
 |---|---|---|
-| `@readonly` | Zero external state mutation | Freely retryable, parallelizable, and cacheable. |
-| `@compensable` | Mutates world state; declares a best-effort inverse recipe (`undo`) | Logged to the session's `effect_log` before execution. Never assumed atomic. |
-| `@irreversible` | Destructive or externally visible mutation (deletes, deploys, external messages) | Supports `dry_run=true` or human approval gate; permanently logged in `effect_log`. |
+| `@readonly` | Zero external state mutation (`read`, `ls`, `glob`, `grep`, `cd`, pipelines, `l3.*`, `dry_run=true`, `exec(..., effect="@readonly")`) | Freely retryable and never pollutes `effect_log`. |
+| `@compensable` | Mutates world state; declares a best-effort inverse recipe (`undo`). Default for `exec`, `run`, `write`, `edit`. | Logged to the session's `effect_log` before execution. Never assumed atomic across external systems. |
+| `@irreversible` | Destructive or externally visible mutation (`job.kill()`, `exec(..., effect="@irreversible")`) | Prompts the host client approval gate (when interactive) and permanently logs in `effect_log`. |
 
 ### Failure Salvage (Roll-Forward Semantics)
 When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT`):
 1. Statements `1..k-1` remain bound as immutable L2 handles—no work is discarded.
-2. Statement `k` halts and emits a structured `FailureReceipt`:
+2. If statement `k` was a non-zero `exec`/`run` (or `on_timeout="kill"`), its captured output is still bound into L2 (`salvaged_handles`) and a capped tail preview is included in `FailureReceipt.error`.
+3. Statement `k` halts and emits a structured `FailureReceipt`:
    ```text
    FailureReceipt {
      step: k,
@@ -72,33 +83,52 @@ When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT
      effects_committed: [ { step: 2, class: "@compensable", action: "...", undo: "..." } ]
    }
    ```
-3. The agent inspects the salvaged handles and committed effects, then rolls forward—retrying smarter, invoking an explicit `undo`, or branching—rather than pretending the prior execution never happened.
+4. For expected non-zero exits (e.g., failing test runs), pass `allow_fail=true` on `t.exec(...)` so the handle binds with `exit=N` and the cell continues executing.
 
 ---
 
 ## 5. Capability Handles & Background Execution
 
 ### Typed Targets
-Execution targets compose cleanly without nested shell escaping and reuse multiplexed transports under the hood:
+Execution targets compose cleanly without nested shell escaping, carry an immutable working directory, and reuse multiplexed OpenSSH `ControlMaster` transports under the hood:
 ```text
-pve = ssh("pve")
-ct  = pve.ct(104)
-app = ct.docker("app")
+host = local()                     # resolves relative to caller cwd (or local("/path"))
+sub  = host.cd("pkg/cache")        # immutable scoped Target
+pve  = ssh("pve")
+ct   = pve.ct(104)
+app  = ct.docker("app")
 
-logs = app.exec("cat /var/log/app.log")
+logs = app.exec("cat /var/log/app.log", effect="@readonly")
 ```
 
-### Background & Timeout Control
+### Target Methods
+* `t.exec(cmd, timeout="30s", on_timeout="kill"|"detach", effect="@compensable"|"@readonly"|"@irreversible", allow_fail=false, undo="...")` → `Lines` (or `RunningHandle` on detach)
+* `t.run(cmd, timeout="60s", on_timeout="detach", effect=...)` → `RunningHandle` (detaches immediately if `timeout` is omitted)
+* `t.read(path)` → `Lines` (`@readonly`)
+* `t.write(path, content, dry_run=false)` → `Exit` (`@compensable`; `@readonly` if `dry_run=true`)
+* `t.edit(path, old, new, dry_run=false, all=false)` or atomic multi-hunk `t.edit(path, [{old: ..., new: ...}], dry_run=false)` → compact unified-diff `Lines` (`@compensable`; `@readonly` if `dry_run=true`). All hunks are validated for exact match uniqueness before any bytes are written.
+* `t.ls(path=".")` → `Table(name, type, size, mode)` (`@readonly`)
+* `t.glob(pattern)` → `Table(path, type, size)` (`@readonly`, supports `**`, skips `.git` unless explicitly targeted)
+* `t.grep(pattern, path=".", glob="", context=0, before=0, after=0)` → `Table(path, line, text)` (`@readonly`; 0 matches returns an empty table with `exit=0`)
+* `t.cd(dir)` → immutable scoped `Target` (`@readonly`)
+
+### Background & Timeout Control (`RunningHandle`)
 Timeout policy is declared at creation to avoid wasted follow-up tool calls:
 ```text
 job = app.run("cargo test --release", timeout="60s", on_timeout="detach")
 ```
-* `on_timeout="kill"` — terminates the process, returns partial output handle + `Exit(timed_out)`.
-* `on_timeout="detach"` — leaves the process running in the daemon and returns a `RunningHandle` supporting `job.status()`, `job.tail(50)`, `job.wait("30s")`, `job.inspect()`, and `job.kill()`.
+* `on_timeout="kill"` — terminates the process group, salvages partial output handle + `Exit(timed_out)`.
+* `on_timeout="detach"` — leaves the process running in the daemon and returns a `RunningHandle` supporting:
+  * `job.status()` → `Record(id, status, exit_code, duration, bytes)`
+  * `job.inspect()` → `Record(id, target, cmd, status, exit_code, duration, bytes)`
+  * `job.tail(50)` → `Lines`
+  * `job.wait("30s")` → `Exit`
+  * `job.wait_for("regex", timeout="60s")` → `Record(matched, status, line, exit_code, duration, timed_out)`
+  * `job.kill()` → `Exit` (`@irreversible`)
 
 ---
 
-## 6. Sub-Agents & Concurrency
+## 6. Sub-Agents & Concurrency *(Target Contract — Pending Host Bridge in [`PLAN.md`](PLAN.md))*
 
 ### Spawn Primitives
 * **`fork(goal, budget=...)`** — Inherits the parent's exact L1 prefix (warm KV-cache hit) plus a **read-only snapshot** of parent L2 handles. Ideal for speculative branches and deep debugging where parent context is already paid for.
@@ -129,7 +159,7 @@ Not injected into default workflows (strict parent-child trees remain the norm),
 
 ## 7. Compaction, Preflight, Interrupts & Self-Description
 
-* **Chapter-End Compaction:** `compact(from_turn, to_turn, summary)` replaces a completed range in L1 with `summary`, archives the raw turns into L3 cold history, and leaves L2 untouched. Best invoked at the trailing edge of a finished subtask so downstream KV-cache prefixes are never invalidated.
-* **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, effect permissions, projection caps) before executing any mutating effect. Diagnostics are one line, structured, and single-fix.
-* **Interrupts (`SIGINT` / `Esc`):** Cancels the active statement, preserves handles from completed prior lines (roll-forward), keeps daemon jobs and L2 intact.
-* **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~1,500-token `guide` output—zero 25-tool JSON schema overhead.
+* **Chapter-End Compaction:** `compact(from_turn, to_turn, summary)` records a chapter summary in L3 while leaving L2 and raw L3 turns untouched. Host clients pair this with trailing-edge L1 range compaction so downstream KV-cache prefixes are never invalidated.
+* **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, immutability, method/verb names with `did you mean` hints, kwarg validation, and static `emit` caps) before executing any statement. Diagnostics are one line, structured, and single-fix.
+* **Interrupts (`SIGINT` / `Esc`):** Cancels the active statement, preserves handles from completed prior lines (roll-forward), and keeps daemon jobs and L2 intact.
+* **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~1,300-token `seki guide` output—zero 25-tool JSON schema overhead.

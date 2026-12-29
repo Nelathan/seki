@@ -1,63 +1,60 @@
 # Open design questions
 
 What we are unsure about, the tradeoffs on each axis, and how each question
-would be settled. `docs/SPEC.md` states the current runtime contract;
-`docs/RATIONALE.md` explains why it is shaped that way. See `AGENTS.md` for how
-this file is worked.
+would be settled. [`SPEC.md`](SPEC.md) states the current runtime contract;
+[`RATIONALE.md`](RATIONALE.md) explains why it is shaped that way. See
+[`AGENTS.md`](../AGENTS.md) for how this file is worked.
 
 Questions are grouped so a session can take **one group** and leave the rest
-alone. Nothing here is decided until explicitly closed.
+alone. Remove groups as they settle.
 
 ---
 
-## Closed decisions
-
-- **Group A — Language: Go (2026-12-29).** Chosen for fast incremental compiles
-  during the agent-gated DX loop and native goroutines/`context.Context` for
-  daemon supervision, timeouts, `SIGINT`, and `RunningHandle`. A later port to
-  Rust (or Blood) remains an option once the semantics settle.
-- **Group B — Architecture split: Standalone `seki` daemon + CLI/JSON-RPC,
-  with `pi` as Client #1 (2026-12-29).** `seki` owns L2, L3, preflight,
-  capabilities, `effect_log`, and roll-forward salvage with zero host
-  assumptions. `pi` plugs in as a thin extension (`clients/pi/`) using
-  `setActiveTools(["seki"])` so we get a daily-driver TUI without compromising
-  the standalone substrate. `Prime Agent` remains a reference for memory
-  economics and evals.
-
----
-
-## Group C. v0.1 Core Runtime Surface (active)
-
-- **C1. Expression runtime:** Build a small, purpose-built Go lexer, Pratt
-  parser, static preflight checker, and immutable typed pipeline evaluator
-  (`Lines`, `Table`, `Record`, `Json`, `Blob`, `Exit`, `RunningHandle`,
-  `Target`; `|`, `?`, `emit`, capability calls) rather than wrapping `nu`.
-- **C2. SSH transport:** Wrap system `ssh` with `ControlMaster`/`ControlPersist`
-  multiplexing so `~/.ssh/config`, `ProxyJump`, agents, and Tailscale SSH work
-  out of the box, composing cleanly with `.ct(id)` (`pct exec`) and
-  `.docker(name)` (`docker exec`) via argv (zero nested shell quoting).
-- **C3. `seki guide`:** Ship the ~1,500-token self-describing spec as a first-
-  class CLI command and test it directly in an LLM DX loop (Gemini Helium).
-
----
-
-## Group D. L3 Cold History Structure (open)
+## Group D. L3 Cold History Structure
 
 - **D1. `OptMem` binary summary tree vs. `bili`-style chaptered archive:**
-  `OptMem` is not decided. L3 starts as an immutable append-only event log with
-  `l3.zoom(range)` and `l3.search(pattern)`; whether compaction indexes L3 as a
-  binary summary tree (`OptMem`) or a simpler chaptered/flat archive (`bili`-like)
-  will be decided after real multi-chapter sessions show what agents actually
-  query.
+  L3 currently stores an immutable append-only turn log and compaction records
+  queried via `l3.zoom(from, to)` and `l3.search(pattern)`. Whether chapter
+  compaction indexes L3 as a binary summary tree (`OptMem`) or a flatter
+  chaptered archive (`bili`-like) remains open until real multi-chapter sessions
+  show what agents actually query.
 
 ---
 
-## Group E. `pi` Client & Sub-Agent Bridge (next, after Group C)
+## Group E. L1-Touching Primitives & Sub-Agent Bridge
 
-- **E1. `clients/pi/` extension:** Thin TypeScript extension hiding built-in
-  tools (`setActiveTools(["seki"])`), forwarding cells to the `seki` daemon,
-  and wiring `@irreversible` approval gates to `ctx.ui.confirm()`.
-- **E2. L1-touching primitives (`compact`, `fork`, `creature`, `recall`):**
-  Validate how cleanly `pi`'s `createAgentSession` + `SessionManager.forkFrom()`
-  and compaction hooks support warm-prefix `fork` and chapter-end range
-  compaction without needing a `pi` fork.
+- **E1. Wiring `compact`, `fork`, `creature`, `recall`, and `return_parent`:**
+  The standalone `seki` daemon owns L2/L3 state, while L1 message history and
+  LLM model invocation live in the host client (e.g. `pi`). Open questions:
+  - How cleanly `pi`'s `createAgentSession`, `SessionManager.forkFrom()`, and
+    compaction hooks support warm-prefix `fork` and chapter-end range
+    compaction without requiring a `pi` fork.
+  - What minimal host-callback protocol lets the daemon expose `fork` /
+    `creature` / `recall` / `return_parent` without leaking `pi`-specific
+    assumptions into `seki`.
+
+---
+
+## Group F. L2 Persistence, Disk Spill & TTL
+
+- **F1. Disk-backed L2 handles and restart survival:**
+  L2 handles currently live in daemon RAM for the lifetime of the daemon
+  process. Open questions:
+  - At what byte threshold large `Lines` and `Blob` handles spill to disk under
+    `~/.seki/sessions/<id>/` with TTL eviction.
+  - Whether session L2/L3 state persists across daemon restarts by default or
+    only when explicitly enabled.
+
+---
+
+## Group G. Remote Target Verification & Stderr / Git Ergonomics
+
+- **G1. Live SSH / Proxmox CT / Docker harness & stderr separation:**
+  `ssh(host)`, `.ct(id)`, and `.docker(name)` compose via `ControlMaster` and
+  argv today, and `exec` merges `stdout`/`stderr` into one `Lines` stream.
+  Open questions:
+  - Adding an integration test harness against live container/SSH targets.
+  - Whether `exec` handles should expose separate `.stdout` / `.stderr` views
+    alongside combined `Lines` to eliminate `2>&1` / `2>/dev/null` plumbing.
+  - Whether read-only `git` helpers (`status`, `diff`, `log`) earn first-class
+    builtins or stay concise via `host.exec("git ...", effect="@readonly")`.

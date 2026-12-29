@@ -117,8 +117,8 @@ Root verifies the fix, applies the config change (`@compensable`), runs a health
 
 Resist the urge to write a custom compiler, a custom terminal emulator, or a swarm framework on day one. Follow the Blood team's discipline: **build the smallest runnable core and let real agent failures shape the language.**
 
-1. **Start with the Daemon + L2 Store (Python or Rust):** A small process holding an immutable handle table (`id → typed value on disk/RAM`), multiplexed SSH/Docker capability wrappers, and `RunningHandle` process supervision.
-2. **Ship a Tiny Expression Runtime First:** You don't need a full programming language—just `let` bindings, typed `|` pipelines (`where`, `select`, `tail`, `head`, `count`, `grep`), `?` fallback, `emit`, and capability calls. Wrap Nushell's engine (`nu` embedded or structured JSON/Arrow IPC) or a 500-line Rust/Python evaluator if you want zero impedance mismatch.
+1. **Start with the Daemon + L2 Store (Go):** A small standalone process holding an immutable handle table (`id → typed value`), multiplexed SSH/Docker capability wrappers, and `RunningHandle` process supervision with native goroutines and `context.Context`.
+2. **Ship a Tiny Expression Runtime First:** You don't need a full programming language—just immutable bindings, typed `|` pipelines (`where`, `select`, `tail`, `head`, `slice`, `count`, `grep`, `json`, `jsonl`), `?` fallback, `emit`, and capability calls in a small, zero-dependency evaluator with sub-second static preflight.
 3. **Wire It as a Single Tool into `pi`:** Expose one `seki` tool + `seki guide` (~1,500 tokens). Keep your existing `pi` canvas while replacing `bash` + stateless `python3 -c` underneath.
 4. **Run the Agent-Gated DX Loop:** Run 20 real infra and coding tasks through it. Every single time Opus or Sonnet makes a syntax mistake, guesses a method name wrong, or blows a projection cap, **do not patch the system prompt**—fix the error message, add the alias, or tighten the preflight check until the model stops tripping.
 
