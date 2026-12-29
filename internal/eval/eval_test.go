@@ -380,16 +380,19 @@ e_fail = host.edit("app.go", [
 		t.Fatalf("failed multi-hunk edit mutated file!")
 	}
 
-	// 4. Atomic multi-hunk success.
+	// 4. Atomic multi-hunk success (hunk 1 expands by 1 line; hunk 2 header must keep original -4 line).
 	resOk := ev.EvalCellWithCwd(ctx, `
 e_ok = host.edit("app.go", [
-  { old: "func a() int { return 1 }", new: "func a() int { return 10 }" },
+  { old: "func a() int { return 1 }", new: "// updated\nfunc a() int { return 10 }" },
   { old: "func b() int { return 1 }", new: "func b() int { return 20 }" }
 ])
 emit(e_ok)
 `, dir)
 	if resOk.Failure != nil {
 		t.Fatalf("multi-hunk edit failed: %s", resOk.Failure.Format())
+	}
+	if len(resOk.Emits) != 1 || !strings.Contains(resOk.Emits[0].Text, "@@ -4,1 +5,1 @@") {
+		t.Fatalf("expected original -4,1 and post-edit +5,1 hunk header, got: %q", resOk.Emits[0].Text)
 	}
 	rawAfterOk, _ := os.ReadFile(srcPath)
 	if !strings.Contains(string(rawAfterOk), "return 10") || !strings.Contains(string(rawAfterOk), "return 20") {

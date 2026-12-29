@@ -551,6 +551,7 @@ func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, e
 	updated := raw
 	var diffLines []string
 	diffLines = append(diffLines, "--- "+path, "+++ "+path)
+	lineDelta := 0
 
 	for i, ed := range edits {
 		if ed.Old == "" {
@@ -567,13 +568,17 @@ func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, e
 		}
 
 		firstIdx := strings.Index(updated, ed.Old)
-		startLine := 1 + strings.Count(updated[:firstIdx], "\n")
+		newStart := 1 + strings.Count(updated[:firstIdx], "\n")
+		oldStart := newStart - lineDelta
+		if origIdx := strings.Index(raw, ed.Old); origIdx >= 0 {
+			oldStart = 1 + strings.Count(raw[:origIdx], "\n")
+		}
 		oldSegs := strings.Split(strings.TrimSuffix(ed.Old, "\n"), "\n")
 		newSegs := strings.Split(strings.TrimSuffix(ed.New, "\n"), "\n")
 		if replaceAll && count > 1 {
-			diffLines = append(diffLines, fmt.Sprintf("@@ -%d +%d (%d occurrences) @@", startLine, startLine, count))
+			diffLines = append(diffLines, fmt.Sprintf("@@ -%d +%d (%d occurrences) @@", oldStart, newStart, count))
 		} else {
-			diffLines = append(diffLines, fmt.Sprintf("@@ -%d,%d +%d,%d @@", startLine, len(oldSegs), startLine, len(newSegs)))
+			diffLines = append(diffLines, fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldStart, len(oldSegs), newStart, len(newSegs)))
 		}
 		for _, l := range oldSegs {
 			diffLines = append(diffLines, "-"+l)
@@ -584,8 +589,10 @@ func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, e
 
 		if replaceAll {
 			updated = strings.ReplaceAll(updated, ed.Old, ed.New)
+			lineDelta += count * (len(newSegs) - len(oldSegs))
 		} else {
 			updated = strings.Replace(updated, ed.Old, ed.New, 1)
+			lineDelta += len(newSegs) - len(oldSegs)
 		}
 	}
 
