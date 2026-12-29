@@ -210,3 +210,70 @@ emit(top)
 		t.Fatalf("unexpected glob emit: %+v", res.Emits)
 	}
 }
+
+func TestNonZeroExitSalvagesOutputAndTail(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	res := ev.EvalCell(ctx, `
+host = local()
+out = host.exec("echo line1; echo fatal boom >&2; exit 3")
+`)
+	if res.Failure == nil {
+		t.Fatalf("expected failure on exit 3")
+	}
+	if !strings.Contains(res.Failure.Error, "fatal boom") || !strings.Contains(res.Failure.Error, "saved as out") {
+		t.Fatalf("expected tail preview and saved handle in FailureReceipt.Error, got: %s", res.Failure.Error)
+	}
+	if _, ok := res.Failure.SalvagedHandles["out"]; !ok {
+		t.Fatalf("expected `out` to be salvaged in L2, got: %+v", res.Failure.SalvagedHandles)
+	}
+	// Roll forward and emit salvaged `out` directly without re-running.
+	res2 := ev.EvalCell(ctx, `emit(out)`)
+	if res2.Failure != nil || len(res2.Emits) != 1 || !strings.Contains(res2.Emits[0].Text, "fatal boom") {
+		t.Fatalf("could not emit salvaged non-zero output: %+v %+v", res2.Emits, res2.Failure)
+	}
+}
+
+func TestSlicingLineNumbersNotOpsAndPreflightKwargs(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	res := ev.EvalCell(ctx, `
+host = local()
+txt = host.exec("printf 'alpha\nbeta\ngamma\ndelta\nepsilon\n'", effect="@readonly")
+s1 = txt[1:3]
+s2 = txt | grep "gamma" numbered=true
+s3 = txt | where line not contains "a"
+emit(s1)
+emit(s2)
+emit(s3)
+emit(txt | head 2 | tail 1)
+`)
+	if res.Failure != nil {
+		t.Fatalf("unexpected failure: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 4 {
+		t.Fatalf("expected 4 emits, got %d", len(res.Emits))
+	}
+	if res.Emits[0].Text != "beta\ngamma" {
+		t.Fatalf("unexpected slice emit: %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "3: gamma" {
+		t.Fatalf("unexpected numbered grep emit: %q", res.Emits[1].Text)
+	}
+	if res.Emits[2].Text != "epsilon" {
+		t.Fatalf("unexpected not contains emit: %q", res.Emits[2].Text)
+	}
+	if res.Emits[3].Label != "txt | head 2 | tail 1" {
+		t.Fatalf("expected full pipe label with args, got: %q", res.Emits[3].Label)
+	}
+
+	// Invalid effect= must fail AT PREFLIGHT before running earlier statements.
+	resBad := ev.EvalCell(ctx, `
+x = host.exec("echo nope", effect="@bogus")
+`)
+	if resBad.Failure == nil || !strings.Contains(resBad.Failure.Error, "preflight") || !strings.Contains(resBad.Failure.Error, "invalid effect") {
+		t.Fatalf("expected preflight error for invalid effect, got: %+v", resBad.Failure)
+	}
+}

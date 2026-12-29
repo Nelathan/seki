@@ -127,7 +127,7 @@ func (t *TableVal) Project() []byte {
 		for cIdx, col := range t.Columns {
 			s := ""
 			if v, ok := row[col]; ok && v != nil {
-				s = ScalarString(v)
+				s = strings.ReplaceAll(strings.ReplaceAll(ScalarString(v), "\r\n", " ↵ "), "\n", " ↵ ")
 			}
 			cells[cIdx] = s
 			if len(s) > widths[cIdx] {

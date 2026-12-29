@@ -496,6 +496,7 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 	start := time.Now()
 	if r.isPureLocal(target) {
 		root, relPat := splitGlobRoot(pattern)
+		includeGit := strings.Contains(filepath.ToSlash(pattern), ".git")
 		cols := []string{"path", "type", "size"}
 		var rows []map[string]val.Value
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
@@ -504,6 +505,9 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if !includeGit && d.IsDir() && d.Name() == ".git" {
+				return filepath.SkipDir
 			}
 			rel, err := filepath.Rel(root, p)
 			if err != nil || rel == "." {

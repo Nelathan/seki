@@ -31,7 +31,11 @@ handles**, and **failure salvage** as first-class invariants:
 
 ## Status
 
-Specification phase (`v0.1`). No runtime code is committed yet.
+Early runnable `v0.1` Go core + `pi` client extension:
+
+- Standalone Go daemon, CLI (`seki guide`, `seki eval`, `seki daemon`, `seki sessions`, `seki stop`), Pratt parser, static preflight checker, immutable L2 handle table, append-only `effect_log` & L3 cold history, composable `local`/`ssh`/`ct`/`docker` targets, and supervised `RunningHandle` jobs.
+- Thin [`pi`](clients/pi/README.md) extension (`clients/pi/seki.ts`) exposing `seki` as the sole active tool.
+- Sub-agents (`fork`, `creature`, `recall`), L2 disk spill/TTL, and L3 indexing (`OptMem` vs. `bili`-style) remain open in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Docs
 

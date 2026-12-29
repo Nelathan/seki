@@ -139,13 +139,28 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 		v, exitVal, effect, emitted, stepEffects, err := ev.evalExpr(ctx, turn, step, expr)
 		committedEffects = append(committedEffects, stepEffects...)
 		if err != nil {
+			errMsg := err.Error()
+			// Preserve captured output handle on non-zero exit / kill timeout so the
+			// agent can inspect or slice it without re-running the command.
+			if isNonNilValue(v) {
+				dur := time.Since(start)
+				if entry, bindErr := ev.Store.Bind(bindName, v, exitVal, dur, effect); bindErr == nil {
+					salvaged[entry.Name] = entry.Value.Summary()
+					res.Receipts = append(res.Receipts, val.FormatReceipt(entry.Name, entry.Value, entry.Exit, entry.Duration, entry.Effect))
+					if preview := tailPreview(v, 10, 512); preview != "" {
+						errMsg = fmt.Sprintf("%s (saved as %s; tail: %s)", errMsg, entry.Name, preview)
+					} else {
+						errMsg = fmt.Sprintf("%s (saved as %s)", errMsg, entry.Name)
+					}
+				}
+			}
 			res.Failure = &FailureReceipt{
 				Step:             step,
-				Error:            err.Error(),
+				Error:            errMsg,
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
+			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), errMsg)
 			return res
 		}
 
@@ -185,16 +200,100 @@ func emitTexts(emits []EmitOutput) []string {
 	return out
 }
 
+func isNonNilValue(v val.Value) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *val.LinesVal:
+		return x != nil
+	case *val.TableVal:
+		return x != nil
+	case *val.BlobVal:
+		return x != nil
+	case *val.RecordVal:
+		return x != nil
+	case *val.JsonVal:
+		return x != nil
+	case *val.ExitVal:
+		return x != nil
+	case *val.RunningHandleVal:
+		return x != nil
+	case *val.TargetVal:
+		return x != nil
+	case *val.StringVal:
+		return x != nil
+	case *val.IntVal:
+		return x != nil
+	case *val.FloatVal:
+		return x != nil
+	case *val.BoolVal:
+		return x != nil
+	case *val.ListVal:
+		return x != nil
+	case *val.NoneVal:
+		return x != nil
+	default:
+		return true
+	}
+}
+
+func tailPreview(v val.Value, maxLines, maxBytes int) string {
+	var text string
+	switch x := v.(type) {
+	case *val.LinesVal:
+		if len(x.Lines) == 0 {
+			return ""
+		}
+		lines := x.Lines
+		if len(lines) > maxLines {
+			lines = lines[len(lines)-maxLines:]
+		}
+		text = strings.Join(lines, " | ")
+	default:
+		text = strings.TrimSpace(string(v.Project()))
+	}
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\n", " | "))
+	if len(text) > maxBytes {
+		text = "..." + text[len(text)-maxBytes:]
+	}
+	return text
+}
+
 func exprLabel(e lang.Expr) string {
 	switch x := e.(type) {
 	case *lang.IdentExpr:
 		return x.Name
+	case *lang.IntLit:
+		return strconv.FormatInt(x.Value, 10)
+	case *lang.StringLit:
+		return strconv.Quote(x.Value)
 	case *lang.FieldExpr:
 		return exprLabel(x.Object) + "." + x.Field
+	case *lang.IndexExpr:
+		return exprLabel(x.Object) + "[" + exprLabel(x.Index) + "]"
+	case *lang.SliceExpr:
+		s, en := "", ""
+		if x.Start != nil {
+			s = exprLabel(x.Start)
+		}
+		if x.End != nil {
+			en = exprLabel(x.End)
+		}
+		return exprLabel(x.Object) + "[" + s + ":" + en + "]"
 	case *lang.PipeExpr:
 		lbl := exprLabel(x.Input)
 		for _, st := range x.Stages {
 			lbl += " | " + st.Verb
+			for _, a := range st.Args {
+				if al := exprLabel(a.Value); al != "" {
+					if a.Name != "" {
+						lbl += " " + a.Name + "=" + al
+					} else {
+						lbl += " " + al
+					}
+				}
+			}
 		}
 		return lbl
 	case *lang.CallExpr:
@@ -319,6 +418,40 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 			}
 		}
 		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("cannot index %s with %s", obj.Kind(), idxVal.Kind())
+	case *lang.SliceExpr:
+		obj, _, _, _, effs, err := ev.evalExpr(ctx, turn, step, e.Object)
+		if err != nil {
+			return nil, nil, val.EffectReadonly, nil, effs, err
+		}
+		var startPtr, endPtr *int
+		if e.Start != nil {
+			sv, _, _, _, ef2, err := ev.evalExpr(ctx, turn, step, e.Start)
+			effs = append(effs, ef2...)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			iv, ok := sv.(*val.IntVal)
+			if !ok {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("slice start must be Int, got %s", sv.Kind())
+			}
+			s := int(iv.V)
+			startPtr = &s
+		}
+		if e.End != nil {
+			evv, _, _, _, ef3, err := ev.evalExpr(ctx, turn, step, e.End)
+			effs = append(effs, ef3...)
+			if err != nil {
+				return nil, nil, val.EffectReadonly, nil, effs, err
+			}
+			iv, ok := evv.(*val.IntVal)
+			if !ok {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("slice end must be Int, got %s", evv.Kind())
+			}
+			en := int(iv.V)
+			endPtr = &en
+		}
+		sliced, err := sliceValue(obj, startPtr, endPtr)
+		return sliced, nil, val.EffectReadonly, nil, effs, err
 	case *lang.FallbackExpr:
 		v, ex, efClass, em, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
 		if err == nil {
@@ -757,6 +890,16 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		if err != nil {
 			return nil, err
 		}
+		numbered := false
+		for _, a := range st.Args[1:] {
+			if a.Name == "numbered" {
+				if bv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, a.Value); err == nil {
+					if b, ok := bv.(*val.BoolVal); ok {
+						numbered = b.V
+					}
+				}
+			}
+		}
 		pat := val.ScalarString(v)
 		re, err := regexp.Compile(pat)
 		if err != nil {
@@ -767,10 +910,50 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			lines = val.NewLines(string(input.Project()))
 		}
 		var out []string
-		for _, l := range lines.Lines {
+		for idx, l := range lines.Lines {
 			if re.MatchString(l) {
-				out = append(out, l)
+				if numbered {
+					out = append(out, fmt.Sprintf("%d: %s", idx+1, l))
+				} else {
+					out = append(out, l)
+				}
 			}
+		}
+		return val.NewLinesFromSlice(out), nil
+
+	case "slice":
+		sv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
+		if err != nil {
+			return nil, err
+		}
+		siv, ok := sv.(*val.IntVal)
+		if !ok {
+			return nil, fmt.Errorf("slice start expects Int, got %s", sv.Kind())
+		}
+		s := int(siv.V)
+		var endPtr *int
+		if len(st.Args) >= 2 {
+			evv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[1].Value)
+			if err != nil {
+				return nil, err
+			}
+			eiv, ok := evv.(*val.IntVal)
+			if !ok {
+				return nil, fmt.Errorf("slice end expects Int, got %s", evv.Kind())
+			}
+			en := int(eiv.V)
+			endPtr = &en
+		}
+		return sliceValue(input, &s, endPtr)
+
+	case "nl":
+		lines, ok := input.(*val.LinesVal)
+		if !ok {
+			lines = val.NewLines(string(input.Project()))
+		}
+		out := make([]string, len(lines.Lines))
+		for i, l := range lines.Lines {
+			out[i] = fmt.Sprintf("%d: %s", i+1, l)
 		}
 		return val.NewLinesFromSlice(out), nil
 
@@ -942,12 +1125,20 @@ func matchPredicate(lhs val.Value, op string, rhs val.Value) (bool, error) {
 	switch op {
 	case "contains":
 		return strings.Contains(ls, rs), nil
+	case "not contains":
+		return !strings.Contains(ls, rs), nil
 	case "matches":
 		re, err := regexp.Compile(rs)
 		if err != nil {
 			return false, fmt.Errorf("invalid regex %q: %v", rs, err)
 		}
 		return re.MatchString(ls), nil
+	case "not matches":
+		re, err := regexp.Compile(rs)
+		if err != nil {
+			return false, fmt.Errorf("invalid regex %q: %v", rs, err)
+		}
+		return !re.MatchString(ls), nil
 	case "==":
 		return compareValues(lhs, rhs) == 0, nil
 	case "!=":
@@ -996,5 +1187,53 @@ func toFloat(v val.Value) (float64, bool) {
 		return 0, false
 	default:
 		return 0, false
+	}
+}
+
+func clampRange(length int, startPtr, endPtr *int) (int, int) {
+	s := 0
+	if startPtr != nil {
+		s = *startPtr
+		if s < 0 {
+			s = length + s
+		}
+	}
+	e := length
+	if endPtr != nil {
+		e = *endPtr
+		if e < 0 {
+			e = length + e
+		}
+	}
+	if s < 0 {
+		s = 0
+	}
+	if s > length {
+		s = length
+	}
+	if e < s {
+		e = s
+	}
+	if e > length {
+		e = length
+	}
+	return s, e
+}
+
+func sliceValue(v val.Value, startPtr, endPtr *int) (val.Value, error) {
+	switch x := v.(type) {
+	case *val.LinesVal:
+		s, e := clampRange(len(x.Lines), startPtr, endPtr)
+		return val.NewLinesFromSlice(x.Lines[s:e]), nil
+	case *val.TableVal:
+		s, e := clampRange(len(x.Rows), startPtr, endPtr)
+		return &val.TableVal{Columns: x.Columns, Rows: x.Rows[s:e]}, nil
+	case *val.ListVal:
+		s, e := clampRange(len(x.Items), startPtr, endPtr)
+		cp := make([]val.Value, e-s)
+		copy(cp, x.Items[s:e])
+		return &val.ListVal{Items: cp}, nil
+	default:
+		return nil, fmt.Errorf("cannot slice %s (supported: Lines, Table, List)", v.Kind())
 	}
 }

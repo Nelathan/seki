@@ -201,6 +201,9 @@ func (p *parser) parseComparison() (Expr, error) {
 	case TokIdent:
 		if tok.Text == "contains" || tok.Text == "matches" {
 			op = tok.Text
+		} else if tok.Text == "not" && p.peekAt(1).Kind == TokIdent && (p.peekAt(1).Text == "contains" || p.peekAt(1).Text == "matches") {
+			p.next() // consume "not"
+			op = "not " + p.peek().Text
 		}
 	}
 	if op == "" {
@@ -237,15 +240,45 @@ func (p *parser) parsePostfix() (Expr, error) {
 			expr = &CallExpr{Span: expr.Pos(), Callee: expr, Args: args}
 		case TokLBracket:
 			lb := p.next()
-			idxExpr, err := p.parseExpr()
-			if err != nil {
-				return nil, err
+			var startExpr, endExpr Expr
+			isSlice := false
+			if p.peek().Kind == TokColon {
+				isSlice = true
+				p.next() // consume ':'
+				if p.peek().Kind != TokRBracket {
+					endExpr, err = p.parseExpr()
+					if err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				firstExpr, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				if p.peek().Kind == TokColon {
+					isSlice = true
+					startExpr = firstExpr
+					p.next() // consume ':'
+					if p.peek().Kind != TokRBracket {
+						endExpr, err = p.parseExpr()
+						if err != nil {
+							return nil, err
+						}
+					}
+				} else {
+					startExpr = firstExpr
+				}
 			}
 			if p.peek().Kind != TokRBracket {
-				return nil, fmt.Errorf("%s: expected ']' after index expression", p.peek().Span)
+				return nil, fmt.Errorf("%s: expected ']' after index/slice expression", p.peek().Span)
 			}
 			p.next()
-			expr = &IndexExpr{Span: lb.Span, Object: expr, Index: idxExpr}
+			if isSlice {
+				expr = &SliceExpr{Span: lb.Span, Object: expr, Start: startExpr, End: endExpr}
+			} else {
+				expr = &IndexExpr{Span: lb.Span, Object: expr, Index: startExpr}
+			}
 		default:
 			return expr, nil
 		}

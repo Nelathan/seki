@@ -148,6 +148,17 @@ type IndexExpr struct {
 func (e *IndexExpr) exprNode() {}
 func (e *IndexExpr) Pos() Span { return e.Span }
 
+// SliceExpr represents 0-based half-open slicing: obj[start:end], obj[:end], obj[start:].
+type SliceExpr struct {
+	Span   Span
+	Object Expr
+	Start  Expr // nil means 0
+	End    Expr // nil means len
+}
+
+func (e *SliceExpr) exprNode() {}
+func (e *SliceExpr) Pos() Span { return e.Span }
+
 // FallbackExpr implements Verse-style failable chaining: Left ? Right.
 type FallbackExpr struct {
 	Span  Span

@@ -105,8 +105,21 @@ function formatResponse(resp: SekiResponse): string {
 	return lines.join("\n") || "(ok)";
 }
 
+function stripCommentsAndStrings(cell: string): string {
+	// Replace comments and quoted string contents so grepping for "@irreversible"
+	// or ".kill(" inside strings does not falsely trigger the approval gate.
+	return cell
+		.replace(/#[^\n]*/g, "")
+		.replace(/"(?:\\.|[^"\\])*"/g, '""')
+		.replace(/'(?:\\.|[^'\\])*'/g, "''");
+}
+
 function hasIrreversibleIntent(cell: string): boolean {
-	return /@irreversible\b/.test(cell) || /\.kill\s*\(/.test(cell);
+	// Check explicit effect="@irreversible" kwarg or unquoted .kill( calls.
+	if (/\beffect\s*=\s*["']@?irreversible["']/.test(cell)) {
+		return true;
+	}
+	return /\.kill\s*\(/.test(stripCommentsAndStrings(cell));
 }
 
 export default function sekiExtension(pi: ExtensionAPI) {

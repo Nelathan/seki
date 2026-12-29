@@ -25,8 +25,8 @@ To read data into L1, slice it in L2 and project explicitly with emit(...).
 Blob | Lines | Table | Record | Json | Exit | RunningHandle | Target
 Scalars: String, Int, Float, Bool (true/false), None, List [...], Record { k: v }
 
-Field & index access:
-  rec.field        rec["key"]        lines[0]        lines[-1]        tbl[0]
+Field, index & slice access (0-based half-open):
+  rec.field   rec["key"]   lines[0]   lines[-1]   lines[10:30]   tbl[0:5]
 
 ## 3. Typed Capabilities (No Nested Shell Escaping)
   host = local()
@@ -42,7 +42,7 @@ Target methods:
   t.read(path)                       -> Lines   (@readonly)
   t.write(path, content, dry_run=false) -> Exit (@compensable; @readonly if dry_run=true)
   t.ls(path=".")                     -> Table(name, type, size, mode) (@readonly)
-  t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports **)
+  t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports **, skips .git)
 
 RunningHandle methods (live jobs survive across turns):
   job.status()                       -> Record(id, status, exit_code, duration, bytes)
@@ -58,10 +58,12 @@ Pipelines never mutate the source handle:
   n    = ooms | count
 
 Pipeline verbs (both "| tail 20" and "| tail(20)" work):
-  where <field> <op> <val>   ops: contains, matches, ==, !=, <, <=, >, >=
+  where <field> <op> <val>   ops: contains, not contains, matches, not matches, ==, !=, <, <=, >, >=
                              (for Lines, use field name "line")
-  grep <regex>               filter Lines by Go regexp
+  grep <regex> [numbered=true] filter Lines by Go regexp (optional 1-based line numbers)
+  nl                         prefix Lines with 1-based line numbers ("1: ...")
   head [N] / tail [N]        first/last N lines or rows (default 10)
+  slice <start> [end]        0-based half-open slice of Lines, Table, or List
   select col1, col2          project Table columns
   sort [col] [desc]          sort Lines or Table
   count                      count Lines, Table rows, or List items -> Int
@@ -69,7 +71,8 @@ Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   lines                      convert value to Lines
   unique / reverse           deduplicate Lines / reverse Lines or Table
 
-Failable fallback (Verse ?):
+Helpers & Fallback:
+  preview(template, bind={k: v})     -> String (@readonly template interpolation)
   cfg = host.read("/etc/app.toml") ? host.read("/etc/app.default.toml") ? fail("no config")
 
 ## 5. Explicit L1 Projection: emit(...)

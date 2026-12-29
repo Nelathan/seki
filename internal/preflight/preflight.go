@@ -3,6 +3,7 @@ package preflight
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Nelathan/seki/internal/lang"
 	"github.com/Nelathan/seki/internal/val"
@@ -62,6 +63,8 @@ var validPipeVerbs = map[string]bool{
 	"select":  true,
 	"tail":    true,
 	"head":    true,
+	"slice":   true,
+	"nl":      true,
 	"count":   true,
 	"grep":    true,
 	"sort":    true,
@@ -200,6 +203,22 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 			return "", err
 		}
 		return "", nil
+	case *lang.SliceExpr:
+		objKind, err := checkExpr(step, e.Object, scope, false)
+		if err != nil {
+			return "", err
+		}
+		if e.Start != nil {
+			if _, err := checkExpr(step, e.Start, scope, false); err != nil {
+				return "", err
+			}
+		}
+		if e.End != nil {
+			if _, err := checkExpr(step, e.End, scope, false); err != nil {
+				return "", err
+			}
+		}
+		return objKind, nil
 	case *lang.BinaryExpr:
 		if _, err := checkExpr(step, e.Left, scope, inWherePredicate); err != nil {
 			return "", err
@@ -298,15 +317,38 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (
 		if err != nil {
 			return "", err
 		}
-		// Check on_timeout policy on .run() / .exec()
+		// Check on_timeout, effect, and timeout kwargs statically on .run() / .exec()
 		if callee.Field == "run" || callee.Field == "exec" {
 			for _, a := range call.Args {
-				if a.Name == "on_timeout" {
+				switch a.Name {
+				case "on_timeout":
 					if s, ok := a.Value.(*lang.StringLit); ok && s.Value != "kill" && s.Value != "detach" {
 						return "", &Diagnostic{
 							Step:    step,
 							Span:    a.Span,
 							Message: fmt.Sprintf("invalid on_timeout=%q; use \"kill\" or \"detach\"", s.Value),
+						}
+					}
+				case "effect":
+					if s, ok := a.Value.(*lang.StringLit); ok {
+						switch s.Value {
+						case "@readonly", "readonly", "@compensable", "compensable", "@irreversible", "irreversible":
+						default:
+							return "", &Diagnostic{
+								Step:    step,
+								Span:    a.Span,
+								Message: fmt.Sprintf("invalid effect=%q; use \"@readonly\", \"@compensable\", or \"@irreversible\"", s.Value),
+							}
+						}
+					}
+				case "timeout":
+					if s, ok := a.Value.(*lang.StringLit); ok {
+						if _, err := time.ParseDuration(s.Value); err != nil {
+							return "", &Diagnostic{
+								Step:    step,
+								Span:    a.Span,
+								Message: fmt.Sprintf("invalid timeout=%q; use a Go duration like \"30s\" or \"500ms\"", s.Value),
+							}
 						}
 					}
 				}
@@ -337,22 +379,46 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Span,
-					Message: "where requires a single predicate, e.g. `| where line contains \"OOM\"`",
+					Message: "where requires a single predicate (ops: contains, not contains, matches, not matches, ==, !=, <, <=, >, >=), e.g. `| where line contains \"OOM\"`",
 				}
 			}
 			if _, err := checkExpr(step, st.Args[0].Value, scope, true); err != nil {
 				return "", err
 			}
 		case "grep":
-			if len(st.Args) != 1 {
+			if len(st.Args) < 1 || len(st.Args) > 2 {
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Span,
-					Message: "grep requires a pattern string, e.g. `| grep \"ERROR\"`",
+					Message: "grep requires a pattern string (and optional numbered=true), e.g. `| grep \"ERROR\"`",
 				}
 			}
-			if _, err := checkExpr(step, st.Args[0].Value, scope, false); err != nil {
-				return "", err
+			for _, a := range st.Args {
+				if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+					return "", err
+				}
+			}
+			curKind = val.KindLines
+		case "slice":
+			if len(st.Args) < 1 || len(st.Args) > 2 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "slice requires 1 or 2 integers, e.g. `| slice 10 30`",
+				}
+			}
+			for _, a := range st.Args {
+				if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+					return "", err
+				}
+			}
+		case "nl":
+			if len(st.Args) != 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "nl takes no arguments: `| nl`",
+				}
 			}
 			curKind = val.KindLines
 		case "tail", "head":
@@ -398,5 +464,5 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 }
 
 func validVerbList() string {
-	return strings.Join([]string{"where", "select", "tail", "head", "count", "grep", "sort", "json", "lines", "unique", "reverse"}, ", ")
+	return strings.Join([]string{"where", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "lines", "unique", "reverse"}, ", ")
 }
