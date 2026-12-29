@@ -20,6 +20,8 @@ To read data into L1, slice it in L2 and project explicitly with emit(...).
   name (e.g. logs_2).
 - List bound handles:    emit(handles())
 - List effect_log:       emit(effects())
+- Named L2 recipe (immutable, no closures):
+    fn line_count(t, p) { f = t.read(p); f | count }
 
 ## 2. Core Types & Literals
 Blob | Lines | Table | Record | Json | Exit | RunningHandle | Target
@@ -27,6 +29,7 @@ Scalars: String ("...", '...', multiline """...""" / '''...''', raw r"..." / r""
 
 Field, index & slice access (0-based half-open; negative indices supported):
   rec.field   rec["key"]   lines[0]   lines[-1]   lines[10:30]   lines[-20:]   tbl[0:5]
+  out.stdout  out.stderr             # separate streams on exec/run Lines handles (receipt notes stderr=N)
 
 ## 3. Typed Capabilities (No Nested Shell Escaping)
   host = local()                     # caller working directory (or local("/path"))
@@ -53,7 +56,7 @@ Target methods:
 RunningHandle methods (live jobs survive across turns):
   job.status()                       -> Record(id, status, exit_code, duration, bytes)
   job.inspect()                      -> Record(id, target, cmd, status, exit_code, duration, bytes)
-  job.tail(50)                       -> Lines
+  job.tail(50, stream="all"|"stdout"|"stderr") -> Lines
   job.wait("30s")                    -> Exit
   job.wait_for("regex", timeout="60s") -> Record(matched, status, line, exit_code, duration, timed_out)
   job.kill()                         -> Exit (@irreversible)
@@ -65,19 +68,21 @@ Pipelines never mutate the source handle:
   n    = ooms | count
 
 Pipeline verbs (both "| tail 20" and "| tail(20)" work):
-  where <field> <op> <val>   ops: contains, not contains, matches, not matches, ==, !=, <, <=, >, >=
-                             (for Lines, use field name "line")
+  where <pred> | where x => <expr>   shorthand (line contains "OOM" && line not contains "debug") or lambda
+                                     ops: &&, ||, !, +, -, *, /, contains, not contains, matches, not matches, ==, !=, <, <=, >, >=
+  map x => <expr>                    transform each item (homogeneous Records auto-promote to Table)
+  each x => <expr>                   run per-item actions/commands (propagates effects & roll-forward salvage)
   grep <regex> [numbered=true] [context=N] [before=N] [after=N]
                              filter Lines by Go regexp with optional line numbers and context
   nl                         prefix Lines with 1-based line numbers ("1: ...")
-  head [N] / tail [N]        first/last N lines or rows (default 10)
+  head [N] / tail [N]        first/last N lines, rows, or list items (default 10)
   slice <start> [end]        0-based half-open slice of Lines, Table, or List (negative allowed)
   select col1, col2          project Table columns
-  sort [col] [desc]          sort Lines or Table
+  sort [col] [desc]          sort Lines, Table, or List
   count                      count Lines, Table rows, or List items -> Int
   json / jsonl               parse JSON or JSON Lines into Table/Record/List
-  lines                      convert value to Lines
-  unique / reverse           deduplicate Lines / reverse Lines or Table
+  lines                      convert value or List to Lines
+  unique / reverse           deduplicate Lines/List / reverse Lines, Table, or List
 
 Helpers & Fallback:
   preview(template, bind={k: v})     -> String (@readonly template interpolation)

@@ -20,7 +20,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 | Layer | Role | Mutability & Retention |
 |---|---|---|
 | **L1 — Attention** | Active prompt / message stream (owned by the host client) | Append-only until explicit `compact(...)`. Optimized for prefix KV-cache hit rate. |
-| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) | Append-only bindings per session in the `seki` daemon. Survives L1 compaction. |
+| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) & named recipes (`fn`) | Append-only bindings per session in the `seki` daemon, persisted atomically under `~/.seki/sessions/<id>/` with content-addressed blob spill (`SEKI_SPILL_BYTES`, default `256 KB`) and TTL eviction (`SEKI_SESSION_TTL`, default `168h`). Survives L1 compaction and daemon restarts. |
 | **L3 — Cold History** | Append-only turn log + compaction records | Immutable archive. Queried lazily via `l3.zoom(from, to)` or `l3.search(pattern)` without mutating L1. |
 | **Execution Plane** | Persistent Unix-socket Go daemon (`seki daemon`) | Owns sessions, multiplexed SSH transports, background jobs, and structured exit/status metadata. Survives client disconnects and `SIGINT`. |
 
@@ -33,6 +33,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 * **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `None`, `List [...]`, `Record { k: v }`.
 * **Field, index & slice access (0-based half-open; negative indices supported):**
   `rec.field`, `rec["key"]`, `lines[0]`, `lines[-1]`, `lines[10:30]`, `lines[-20:]`, `tbl[0:5]`.
+  `exec`/`run` `Lines` handles also expose separate `.stdout` and `.stderr` `Lines` views (and note `stderr=N` in their L1 receipt when `stderr` is non-empty).
 
 ### L1 Receipt Format
 Every handle-producing expression returns a single receipt line to L1 unless explicitly projected:
@@ -47,10 +48,22 @@ Rebinding an existing handle name fails static preflight; handles are strictly i
   h2 = h1 | where line contains "OOM" | tail 20
   ```
   Supported verbs:
-  * `where <field> <op> <val>` (`contains`, `not contains`, `matches`, `not matches`, `==`, `!=`, `<`, `<=`, `>`, `>=`; use `line` for `Lines`)
+  * `where <pred>` or `where x => <expr>` (shorthand like `line contains "OOM" && line not contains "debug"` or inline lambda; ops: `&&`, `||`, `!`, `+`, `-`, `*`, `/`, `contains`, `not contains`, `matches`, `not matches`, `==`, `!=`, `<`, `<=`, `>`, `>=`)
+  * `map x => <expr>` (transforms `Lines`, `Table`, or `List`; homogeneous `Record` results auto-promote to `Table`)
+  * `each x => <expr>` (per-item actions/commands; propagates committed effects and roll-forward salvage on failure)
   * `grep <regex> [numbered=true] [context=N] [before=N] [after=N]`
   * `nl` (1-based line numbers), `head [N]`, `tail [N]`, `slice <start> [end]`
   * `select col1, col2`, `sort [col] [desc]`, `count`, `json`, `jsonl`, `lines`, `unique`, `reverse`
+* **Inline Lambdas & Named L2 Recipes (No Closures):**
+  * Lambdas (`x => expr`) are inline-only inside `| map`, `| each`, and `| where`—never stored as L2 handle values.
+  * Multi-step reusable logic is factored into immutable named L2 recipes:
+    ```text
+    fn line_count(t, path) {
+      f = t.read(path)
+      f | count
+    }
+    ```
+    Recipes are stored by source/AST in the session store (closure-free, plain JSON persistence) and appear in `handles()`.
 * **Failable chaining (Verse `?`):** Short-circuiting fallbacks replace `try/except` boilerplate:
   ```text
   cfg = app.read("/etc/app.toml") ? app.read("/etc/app.default.toml") ? fail("no config found")
@@ -121,7 +134,7 @@ job = app.run("cargo test --release", timeout="60s", on_timeout="detach")
 * `on_timeout="detach"` — leaves the process running in the daemon and returns a `RunningHandle` supporting:
   * `job.status()` → `Record(id, status, exit_code, duration, bytes)`
   * `job.inspect()` → `Record(id, target, cmd, status, exit_code, duration, bytes)`
-  * `job.tail(50)` → `Lines`
+  * `job.tail(50, stream="all"|"stdout"|"stderr")` → `Lines`
   * `job.wait("30s")` → `Exit`
   * `job.wait_for("regex", timeout="60s")` → `Record(matched, status, line, exit_code, duration, timed_out)`
   * `job.kill()` → `Exit` (`@irreversible`)

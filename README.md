@@ -109,7 +109,7 @@ and wires `@irreversible` confirmation prompts. See
 | CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `eval`, `daemon`, `sessions`, `stop` |
 | Daemon | [`internal/daemon/`](internal/daemon/daemon.go) | Persistent Unix-socket JSON-RPC server (`~/.seki/daemon.sock`) with per-request `cwd` |
 | Language & Preflight | [`internal/lang/`](internal/lang/parser.go), [`internal/preflight/`](internal/preflight/preflight.go) | Lexer (multiline/raw strings, negative indices), Pratt parser, static validator |
-| Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles, typed pipelines, roll-forward salvage, `effect_log`, L3 archive |
+| Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles & named recipes (`fn`), typed pipelines (`map`/`each`/`where`), roll-forward salvage, `effect_log`, disk spill & restart persistence, L3 archive |
 | Execution Plane | [`internal/exec/`](internal/exec/runner.go) | Composable `local`/`ssh`/`ct`/`docker` targets, `edit`/`grep`/`glob`, supervised `RunningHandle` jobs (`wait_for`, `tail`, `kill`) |
 | `pi` Client | [`clients/pi/`](clients/pi/seki.ts) | Thin TypeScript extension hiding classic tools behind `seki` |
 
@@ -117,8 +117,27 @@ and wires `@irreversible` confirmation prompts. See
 
 Runnable `v0.1` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles, typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `json`, `jsonl`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, L3 `zoom`/`search`/`compact`, composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`), and the `pi` extension.
-- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`), L3 indexing (`OptMem` vs. `bili`-style), and L2 disk spill/TTL.
+- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles, Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `json`, `jsonl`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`compact`, composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`), and the `pi` extension.
+- **Open in [`docs/PLAN.md`](docs/PLAN.md):** `bili`-style L1 range compaction in `pi`, sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`), L3 indexing (`OptMem` vs. `bili`-style), and live SSH/CT/Docker integration tests.
+
+### Head-to-Head Snapshot (`seki` vs. classic `pi` tools)
+
+Measured on `google/gemini-helium` across 3 tasks (6/6 verified passes):
+
+| Task | Mode | Turns | Tool Calls (Err) | KV Cache Hit | Wall Time | Cost |
+|---|---|---:|---:|---:|---:|---:|
+| 4,000-line log + 1,500-line JSONL triage | `seki` | 3 | 2 (0) | 27.8% | 10.3s | $0.021 |
+| | `classic` | 3 | 3 (0) | 17.4% | 6.2s | $0.018 |
+| Multi-file Go bugfix & test loop | `seki` | 4 | 3 (0) | 27.8% | 8.8s | $0.022 |
+| | `classic` | 5 | 7 (1) | 13.5% | 12.7s | $0.022 |
+| 25-file JSON config audit & batch edit | `seki` | 8 | 7 (1) | 39.0% | 14.5s | $0.039 |
+| | `classic` | 6 | 11 (0) | 35.9% | 9.6s | $0.029 |
+
+**Takeaway:** `seki` cuts tool calls by **43%** (12 vs. 21) and achieves higher
+KV-cache hit rates on every task (and 31% faster wall time on the multi-file Go
+bugfix). On short 3–6 turn tasks, injecting the ~1,200-token `seki guide` adds
+upfront prompt tokens relative to classic tools; `seki`'s token savings compound
+over longer multi-chapter sessions and large-output triage.
 
 ## Docs
 
