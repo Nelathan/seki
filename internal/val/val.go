@@ -69,17 +69,38 @@ func (b *BlobVal) Project() []byte { return b.Data }
 func (*BlobVal) isValue()          {}
 
 type LinesVal struct {
-	Lines []string
-	Bytes int
+	Lines      []string
+	Bytes      int
+	HasStreams bool
+	Stdout     []string
+	Stderr     []string
+}
+
+func splitRawLines(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	return strings.Split(trimmed, "\n")
 }
 
 func NewLines(raw string) *LinesVal {
 	if raw == "" {
 		return &LinesVal{Lines: nil, Bytes: 0}
 	}
-	trimmed := strings.TrimSuffix(raw, "\n")
-	lines := strings.Split(trimmed, "\n")
-	return &LinesVal{Lines: lines, Bytes: len(raw)}
+	return &LinesVal{Lines: splitRawLines(raw), Bytes: len(raw)}
+}
+
+// NewExecLines creates a LinesVal preserving combined arrival-order output
+// alongside separate stdout and stderr views for `.stdout` / `.stderr` access.
+func NewExecLines(combined, stdout, stderr string) *LinesVal {
+	return &LinesVal{
+		Lines:      splitRawLines(combined),
+		Bytes:      len(combined),
+		HasStreams: true,
+		Stdout:     splitRawLines(stdout),
+		Stderr:     splitRawLines(stderr),
+	}
 }
 
 func NewLinesFromSlice(lines []string) *LinesVal {
@@ -97,6 +118,9 @@ func NewLinesFromSlice(lines []string) *LinesVal {
 
 func (l *LinesVal) Kind() Kind { return KindLines }
 func (l *LinesVal) Summary() string {
+	if l.HasStreams && len(l.Stderr) > 0 {
+		return fmt.Sprintf("Lines(%s lines, %s, stderr=%s)", FormatComma(len(l.Lines)), FormatBytes(l.Bytes), FormatComma(len(l.Stderr)))
+	}
 	return fmt.Sprintf("Lines(%s lines, %s)", FormatComma(len(l.Lines)), FormatBytes(l.Bytes))
 }
 func (l *LinesVal) Project() []byte {

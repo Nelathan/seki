@@ -317,6 +317,16 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 				Message: fmt.Sprintf("unknown RunningHandle method %q; valid methods: status, tail, wait, wait_for, inspect, kill", e.Field),
 			}
 		}
+		if objKind == val.KindLines {
+			if e.Field == "stdout" || e.Field == "stderr" {
+				return val.KindLines, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown Lines field %q; exec/run Lines handles support .stdout and .stderr (or pipe with '|')", e.Field),
+			}
+		}
 		return "", nil
 	case *lang.IndexExpr:
 		if _, err := checkExpr(step, e.Object, scope, recipes, false); err != nil {

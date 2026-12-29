@@ -32,15 +32,22 @@ type Job struct {
 	Status     string // "running", "exited", "killed", "timed_out"
 	ExitCode   int
 	buf        bytes.Buffer
+	stdoutBuf  bytes.Buffer
+	stderrBuf  bytes.Buffer
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	done       chan struct{}
 	notifyCh   chan struct{}
 }
 
-func (j *Job) appendOutput(p []byte) {
+func (j *Job) appendOutput(stream string, p []byte) {
 	j.mu.Lock()
 	j.buf.Write(p)
+	if stream == "stderr" {
+		j.stderrBuf.Write(p)
+	} else {
+		j.stdoutBuf.Write(p)
+	}
 	if j.notifyCh != nil {
 		close(j.notifyCh)
 		j.notifyCh = make(chan struct{})
@@ -77,12 +84,29 @@ func (j *Job) snapshot() (status string, exitCode int, dur time.Duration, output
 	return
 }
 
+func (j *Job) snapshotStreams() (status string, exitCode int, dur time.Duration, combined, stdout, stderr string) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	status = j.Status
+	exitCode = j.ExitCode
+	if j.FinishedAt.IsZero() {
+		dur = time.Since(j.StartedAt)
+	} else {
+		dur = j.FinishedAt.Sub(j.StartedAt)
+	}
+	combined = j.buf.String()
+	stdout = j.stdoutBuf.String()
+	stderr = j.stderrBuf.String()
+	return
+}
+
 type jobWriter struct {
-	job *Job
+	job    *Job
+	stream string
 }
 
 func (w jobWriter) Write(p []byte) (int, error) {
-	w.job.appendOutput(p)
+	w.job.appendOutput(w.stream, p)
 	return len(p), nil
 }
 
@@ -202,9 +226,8 @@ func (r *Runner) startJob(target *val.TargetVal, shellCmd string) (*Job, error) 
 	r.jobs[id] = job
 	r.mu.Unlock()
 
-	w := jobWriter{job: job}
-	cmd.Stdout = w
-	cmd.Stderr = w
+	cmd.Stdout = jobWriter{job: job, stream: "stdout"}
+	cmd.Stderr = jobWriter{job: job, stream: "stderr"}
 
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -275,9 +298,9 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 
 	select {
 	case <-job.done:
-		_, code, dur, out := job.snapshot()
+		_, code, dur, out, stdout, stderr := job.snapshotStreams()
 		ex := &val.ExitVal{Code: code, Duration: dur, Effect: effect}
-		lines := val.NewLines(out)
+		lines := val.NewExecLines(out, stdout, stderr)
 		if code != 0 && !allowFail {
 			return lines, ex, fmt.Errorf("command exited with code %d on %s", code, target.Describe())
 		}
@@ -296,9 +319,9 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 		}
 		r.killJob(job, "timed_out")
 		<-job.done
-		_, code, dur, out := job.snapshot()
+		_, code, dur, out, stdout, stderr := job.snapshotStreams()
 		ex := &val.ExitVal{Code: code, Duration: dur, Effect: effect, TimedOut: true}
-		return val.NewLines(out), ex, fmt.Errorf("command timed out after %s on %s", timeout, target.Describe())
+		return val.NewExecLines(out, stdout, stderr), ex, fmt.Errorf("command timed out after %s on %s", timeout, target.Describe())
 
 	case <-ctx.Done():
 		// SIGINT / cancellation: keep detached if onTimeout=="detach", else kill.
@@ -376,13 +399,24 @@ func (r *Runner) JobInspect(id string) (*val.RecordVal, error) {
 	), nil
 }
 
-func (r *Runner) JobTail(id string, n int) (*val.LinesVal, error) {
+func (r *Runner) JobTail(id string, n int, stream string) (*val.LinesVal, error) {
 	job, err := r.getJob(id)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, out := job.snapshot()
-	lines := val.NewLines(out)
+	_, _, _, combined, stdout, stderr := job.snapshotStreams()
+	raw := combined
+	switch stream {
+	case "", "all", "combined":
+		raw = combined
+	case "stdout":
+		raw = stdout
+	case "stderr":
+		raw = stderr
+	default:
+		return nil, fmt.Errorf("invalid job.tail stream=%q; use \"all\", \"stdout\", or \"stderr\"", stream)
+	}
+	lines := val.NewLines(raw)
 	if n > 0 && len(lines.Lines) > n {
 		return val.NewLinesFromSlice(lines.Lines[len(lines.Lines)-n:]), nil
 	}

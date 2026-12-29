@@ -422,6 +422,17 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 		if err != nil {
 			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
+		if lv, ok := obj.(*val.LinesVal); ok {
+			if e.Field == "stdout" || e.Field == "stderr" {
+				if !lv.HasStreams {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("cannot access .%s on non-exec Lines handle (only exec/run outputs separate stdout and stderr)", e.Field)
+				}
+				if e.Field == "stdout" {
+					return val.NewLinesFromSlice(lv.Stdout), nil, val.EffectReadonly, nil, effs, nil
+				}
+				return val.NewLinesFromSlice(lv.Stderr), nil, val.EffectReadonly, nil, effs, nil
+			}
+		}
 		if rec, ok := obj.(*val.RecordVal); ok {
 			v, exists := rec.Fields[e.Field]
 			if !exists {
@@ -1061,7 +1072,11 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 				n = int(iv.V)
 			}
 		}
-		lines, err := ev.Runner.JobTail(job.ID, n)
+		stream := "all"
+		if sv, ok := kw["stream"]; ok {
+			stream = val.ScalarString(sv)
+		}
+		lines, err := ev.Runner.JobTail(job.ID, n, stream)
 		return lines, nil, val.EffectReadonly, nil, effs, err
 	case "wait":
 		var timeout time.Duration

@@ -617,3 +617,54 @@ out = write_then_fail(host, "created.txt")
 		t.Fatalf("expected 1 committed effect from failing recipe, got: %+v", rEff.Failure)
 	}
 }
+
+func TestExecStdoutStderrViewsAndJobTailStream(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	res := ev.EvalCell(ctx, `
+host = local()
+out = host.exec("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2", effect="@readonly")
+parsed = out.stdout | json
+err_lines = out.stderr
+emit(parsed)
+emit(err_lines)
+`)
+	if res.Failure != nil {
+		t.Fatalf("stdout/stderr cell failed: %s", res.Failure.Format())
+	}
+	if !strings.Contains(res.Receipts[1], "stderr=1") {
+		t.Fatalf("expected stderr=1 hint in receipt, got: %s", res.Receipts[1])
+	}
+	if !strings.Contains(res.Emits[0].Text, "ok: true") {
+		t.Fatalf("expected clean JSON parsed from out.stdout, got: %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "warn: noisy stderr" {
+		t.Fatalf("expected stderr line, got: %q", res.Emits[1].Text)
+	}
+
+	// Non-exec Lines handle rejects .stderr cleanly.
+	tmp := filepath.Join(t.TempDir(), "plain.txt")
+	_ = os.WriteFile(tmp, []byte("hello\n"), 0o644)
+	rBad := ev.EvalCell(ctx, `
+f = host.read("`+tmp+`")
+emit(f.stderr)
+`)
+	if rBad.Failure == nil || !strings.Contains(rBad.Failure.Error, "non-exec Lines") {
+		t.Fatalf("expected error accessing .stderr on read() handle, got: %+v", rBad.Failure)
+	}
+
+	// Detached job supports stream="stdout" and stream="stderr" in job.tail().
+	rJob := ev.EvalCell(ctx, `
+job = host.run("echo out_line; echo err_line >&2", effect="@readonly")
+w = job.wait("3s")
+emit(job.tail(10, stream="stdout"))
+emit(job.tail(10, stream="stderr"))
+`)
+	if rJob.Failure != nil {
+		t.Fatalf("job.tail stream cell failed: %s", rJob.Failure.Format())
+	}
+	if rJob.Emits[0].Text != "out_line" || rJob.Emits[1].Text != "err_line" {
+		t.Fatalf("unexpected job.tail stream emits: %+v", rJob.Emits)
+	}
+}
