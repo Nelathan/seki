@@ -17,7 +17,7 @@ stability**, **immutable data handles**, and **roll-forward failure salvage**.
 ## Why seki
 
 - **Data Plane ≠ Attention Plane:** Commands bind immutable, typed handles
-  (`Lines`, `Table`, `Record`, `Json`, `RunningHandle`, `Target`) in working
+  (`Lines`, `Table`, `Record`, `Json`, `RunningHandle`, `Agent`, `Target`) in working
   memory (L2) and return a one-line metadata receipt to active context (L1).
   Data enters L1 only through explicit, byte-capped `| emit` or `| peek` projections.
 - **Roll-Forward, Never Fake Rollback:** L2 handles are immutable; external
@@ -104,7 +104,7 @@ and wires `@irreversible` confirmation prompts. See
 
 | Component | Path | Responsibility |
 |---|---|---|
-| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `tools`, `eval`, `daemon`, `sessions`, `stop` |
+| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop` |
 | Daemon | [`internal/daemon/`](internal/daemon/daemon.go) | Persistent Unix-socket JSON-RPC server (`~/.seki/daemon.sock`) with per-request `cwd` |
 | Language & Preflight | [`internal/lang/`](internal/lang/parser.go), [`internal/preflight/`](internal/preflight/preflight.go) | Lexer (multiline/raw strings, negative indices), Pratt parser, static validator |
 | Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles & named recipes (`fn`), typed pipelines (`map`/`each`/`where`), roll-forward salvage, `effect_log`, disk spill & restart persistence, L3 archive |
@@ -113,10 +113,10 @@ and wires `@irreversible` confirmation prompts. See
 
 ## Status
 
-Runnable `v0.1` standalone Go core + `pi` client extension.
+Runnable `v0.2` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit`, Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `count_by`, `json`, `jsonl`, `csv`, `tsv`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), and the `pi` extension.
-- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`), L3 indexing (`OptMem` vs. `bili`-style), and live SSH/CT/Docker integration tests.
+- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit` (expanding small nested `Record`/`List` structures and salvaging named bindings on cap overflow), Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context & origin line numbers, `nl` preserving slice offsets, `slice`, `select`, `sort`, `count`, `count_by`, `json`/`jsonl` with `NaN`/`Infinity` fallback, `csv`, `tsv`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep` (with `{a,b}` brace expansion)/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), async trunk→branch sub-agents (`fork`, `creature`, `recall`, `return_parent`, `bail`, `@ro preview`, `Agent` `wait`/`status`/`export`/`salvage`/`transcript`) wired end-to-end in `pi` with mid-cell spawn streaming, persisted child JSONL transcripts, branch-delta token limits, deduplicated steering delivery, and `pi --resume` reconciliation.
+- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Live SSH/CT/Docker integration verification and whether L3 ever needs indexing beyond full-log `search`/`zoom` + chapter summaries.
 
 ### Head-to-Head Snapshot (`seki` vs. classic `pi` tools)
 
@@ -139,7 +139,7 @@ over longer multi-chapter sessions and large-output triage.
 
 ## Docs
 
-- [`docs/SPEC.md`](docs/SPEC.md) — authoritative v0.1 language and runtime contract.
+- [`docs/SPEC.md`](docs/SPEC.md) — authoritative v0.2 language and runtime contract.
 - [`docs/RATIONALE.md`](docs/RATIONALE.md) — lineage, design philosophy, token economics, and build discipline.
 - [`docs/PLAN.md`](docs/PLAN.md) — open design questions.
 - [`clients/pi/README.md`](clients/pi/README.md) — `pi` extension setup and commands.

@@ -1,8 +1,8 @@
 package guide
 
-// Text is the ~1,200-token self-describing v0.1 spec printed by `seki guide`.
+// Text is the ~1,300-token self-describing v0.2 spec printed by `seki guide`.
 // Keep it exact to implemented behavior; never advertise unimplemented calls.
-const Text = `# seki v0.1 — Agent Orchestration REPL Guide
+const Text = `# seki v0.2 — Agent Orchestration REPL Guide
 
 seki separates the Data Plane (L2 immutable handles) from the Attention Plane
 (L1 context). Commands never dump raw stdout into L1; every binding returns a
@@ -23,7 +23,7 @@ To read data into L1, slice it in L2 and project left-to-right with | emit or | 
     fn line_count(t, p) { f = t.read(p); f | count }
 
 ## 2. Core Types & Literals
-Blob | Lines | Table | Record | Json | Exit | RunningHandle | Target
+Blob | Lines | Table | Record | Json | Exit | RunningHandle | Agent | Target
 Scalars: String ("...", '...', multiline """...""" / '''...''', raw r"..." / r"""...""" / backtick), Int, Float, Bool (true/false), Duration (500ms, 30s, 2m, 1h), null, List [...], Record { k: v }
 
 Field, index & slice access (0-based half-open; negative indices supported):
@@ -52,9 +52,9 @@ Target methods:
   t.edit(path, old, new, dry_run=false, all=false) -> Lines diff (@compensable; @readonly if dry_run=true)
       (also accepts multi-hunk list: t.edit(path, [{old: "...", new: "..."}], dry_run=false))
   t.ls(path=".")                     -> Table(name, type, size, mode) (@readonly)
-  t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports **, skips .git)
+  t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports ** and {a,b}, skips .git)
   t.grep(pattern, path=".", glob="", context=0, before=0, after=0)
-      -> Table(path, line, text) (@readonly; 0 matches returns empty Table with exit=0)
+      -> Table(path, line, text) (@readonly; glob supports {a,b}; 0 matches returns empty Table)
   t.tools()                          -> Table(name, path) (@readonly; installed CLI tools on target)
 
 RunningHandle methods & concurrent combinators (live jobs survive across turns):
@@ -81,7 +81,7 @@ Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   each x => <expr>                   run per-item actions/commands (propagates effects & roll-forward salvage)
   grep <regex> [numbered=true] [context=N] [before=N] [after=N]
                                      filter Lines by Go regexp with optional line numbers and context
-  nl                                 prefix Lines with 1-based line numbers ("1: ...")
+  nl                                 prefix Lines with 1-based line numbers (preserves origin across slices/tail)
   head [N] / tail [N]                first/last N lines, rows, or list items (default 10)
   slice <start> [end]                0-based half-open slice of Lines, Table, or List (negative allowed)
   select col1, col2                  project Table columns
@@ -100,7 +100,26 @@ Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   returns a FailureReceipt listing salvaged_handles and effects_committed.
   Inspect salvaged handles and roll forward—never re-fetch completed work.
 
-## 6. Cold History (L3) & Chapter Compaction
+## 6. Sub-Agents (Async Trunk -> Branch)
+All sub-agents spawn asynchronously (even mid-cell, so spawn + wait works in one cell),
+return an immutable Agent handle, and steer trunk on completion unless already awaited (no nesting):
+  a1 = fork("goal", inputs={}, timeout=5m, max_tokens=0)          # warm L1 prefix + cloned L2
+  a2 = creature("goal", model="", prompt="", inputs={}, timeout=5m, max_tokens=0)  # clean L1 + explicit L2
+  a3 = recall(a1, "answers/follow-up", inputs={}, model="", timeout=5m)  # new ID with a1's L1+L2 continuity
+
+Inspecting & waiting on Agent handles:
+  a1.status()                        -> Record(id, kind, status, narrative, transcript, tokens, duration)
+  a1.wait(timeout=5m)                -> Record(id, kind, status, narrative, export, salvage, effects, transcript, ...)
+  wait_all([a1, a2], timeout=5m)     -> Table(id, kind, status, narrative, tokens, duration)
+  wait_any([a1, a2], timeout=5m)     -> Record(...) (wakes as soon as any branch returns/bails/stops)
+  a1.export / a1.salvage / a1.narrative / a1.rendered / a1.effects / a1.transcript
+
+Inside a sub-agent (branch -> trunk):
+  @ro preview(template, bind={...})  -> String (validates {placeholders} and 4096 B cap)
+  return_parent("concise summary", export={ k: h }, status="completed"|"blocked"|"needs_input", template=null, bind={})
+  bail("why blocked / questions", export={...})   # clean early exit; trunk can inspect salvage and recall
+
+## 7. Cold History (L3) & Chapter Compaction
   l3.zoom(1, 5) | emit               -> Table(turn, source, receipts, error)
   l3.search("OOM") | emit            -> Table(turn, source, receipts, error)
   l3.summaries() | emit              -> Table(id, from_summary, from_turn, to_turn, summary)

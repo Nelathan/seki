@@ -12,34 +12,19 @@ alone. Remove groups as they settle.
 
 ## Group D. L3 Cold History Structure
 
-- **D1. `OptMem` binary summary tree vs. `bili`-style chaptered archive:**
-  L3 currently stores an immutable append-only turn log and compaction records
-  queried via `l3.zoom(from, to)` and `l3.search(pattern)`. Whether chapter
-  compaction indexes L3 as a binary summary tree (`OptMem`) or a flatter
-  chaptered archive (`bili`-like) remains open until real multi-chapter sessions
-  show what agents actually query.
+- **D1. Whether L3 needs anything beyond full-log `search`/`zoom` + chapter summaries:**
+  L3 currently stores an immutable append-only turn log and `s1`/`s2` compaction
+  records queried via `l3.zoom(from, to)`, `l3.search(pattern)`, and
+  `l3.summaries()`. `OptMem`-style binary summary trees remain an unproven idea
+  — full L3 search may already be more turn-efficient. Keep this deferred until
+  real multi-chapter sessions show concrete friction.
 
 ---
 
-## Group E. Sub-Agent Host Bridge
+## Group G. Remote Target Verification
 
-- **E1. Wiring `fork`, `creature`, `recall`, and `return_parent`:**
-  The standalone `seki` daemon owns L2/L3 state, while L1 message history and
-  LLM model invocation live in the host client (e.g. `pi`). Open questions:
-  - How cleanly `pi`'s `createAgentSession` and `SessionManager.forkFrom()`
-    support warm-prefix `fork` alongside clean-slate `creature` and L2-warm
-    `recall` without requiring a `pi` fork.
-  - What minimal host-callback protocol lets the daemon expose `fork` /
-    `creature` / `recall` / `return_parent` without leaking `pi`-specific
-    assumptions into `seki`.
-
----
-
-## Group G. Remote Target Verification & Git Ergonomics
-
-- **G1. Live SSH / Proxmox CT / Docker harness & optional git helpers:**
+- **G1. Live SSH / Proxmox CT / Docker integration harness:**
   `ssh(host)`, `.ct(id)`, and `.docker(name)` compose via `ControlMaster` and
-  argv today. Open questions:
-  - Adding an integration test harness against live container/SSH targets.
-  - Whether read-only `git` helpers (`status`, `diff`, `log`) earn first-class
-    builtins or stay concise via `@ro local.exec("git ...")`.
+  argv today, but need live end-to-end verification (including `ControlPersist`
+  stdio behavior, remote `ls` schema parity with `Table(name, type, size, mode)`,
+  and remote `grep`/`glob` compatibility inside minimal/Alpine containers).

@@ -1,4 +1,4 @@
-# seki — Agent Orchestration REPL (v0.1)
+# seki — Agent Orchestration REPL (v0.2)
 
 A minimal, typed, roll-forward orchestration REPL designed for LLM agents operating on real systems. Not a general-purpose programming language and not a human interactive shell—an execution and memory substrate that treats **KV-cache stability**, **immutable data handles**, and **failure salvage** as first-class invariants.
 
@@ -29,7 +29,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 ## 3. Data Model, Literals & Pipeline Semantics
 
 ### Core Types & Literals
-* **Handle types:** `Blob` (raw bytes) | `Lines` (indexed text) | `Table` (columnar records) | `Record` (key-value map) | `Json` | `Exit` (status, duration, effect class) | `RunningHandle` (live background job) | `Target` (execution capability)
+* **Handle types:** `Blob` (raw bytes) | `Lines` (indexed text) | `Table` (columnar records) | `Record` (key-value map) | `Json` | `Exit` (status, duration, effect class) | `RunningHandle` (live background job) | `Agent` (async sub-agent run) | `Target` (execution capability)
 * **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `Duration` (`500ms`, `30s`, `2m`, `1h`), `null`, `List [...]`, `Record { k: v }`.
 * **Field, index & slice access (0-based half-open; negative indices supported):**
   `rec.field`, `rec["key"]`, `lines[0]`, `lines[-1]`, `lines[10:30]`, `lines[-20:]`, `tbl[0:5]`.
@@ -54,9 +54,9 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
   * `map x => <expr>` (transforms `Lines`, `Table`, or `List`; homogeneous `Record` results auto-promote to `Table`)
   * `each x => <expr>` (per-item actions/commands; propagates committed effects and roll-forward salvage on failure)
   * `grep <regex> [numbered=true] [context=N] [before=N] [after=N]`
-  * `nl` (1-based line numbers), `head [N]`, `tail [N]`, `slice <start> [end]`
-  * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `json`, `jsonl`, `csv`, `tsv`, `lines`, `unique`, `reverse`
-  * `peek [n]` (projects bounded preview to L1 and passes full value, exit metadata, and effect class through unchanged), `emit [max_bytes]` (projects full value up to `max_bytes` to L1 and passes through; bare `expr | emit` does not auto-bind an `hN` handle)
+  * `nl` (1-based line numbers; preserves origin line numbers across `slice`/`[a:b]`/`head`/`tail`, as does `| grep ... numbered=true`), `head [N]`, `tail [N]`, `slice <start> [end]`
+  * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `json`, `jsonl` (standard JSON, with fallback normalizing bare `NaN`/`Infinity`/`-Infinity` tokens outside strings to `null`), `csv`, `tsv`, `lines`, `unique`, `reverse`
+  * `peek [n]` (projects bounded preview to L1 and passes full value, exit metadata, and effect class through unchanged), `emit [max_bytes]` (projects full value up to `max_bytes` to L1, expanding small nested `Record`/`List` structures while keeping bulky handles as 1-line summaries, and passes through; bare `expr | emit` does not auto-bind an `hN` handle)
 * **Inline Lambdas & Named L2 Recipes (No Closures):**
   * Lambdas (`x => expr`) are inline-only inside `| map`, `| each`, and `| where`—never stored as L2 handle values.
   * Multi-step reusable logic is factored into immutable named L2 recipes:
@@ -71,7 +71,7 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
   ```text
   cfg = app.read("/etc/app.toml") ? app.read("/etc/app.default.toml") ? fail("no config found")
   ```
-* **Explicit L1 Projection (`| emit` & `| peek`):** Data enters the attention window left-to-right via `| emit [max_bytes]` (default `4096`, hard cap `65536`) or `| peek [n]` (default `5`). Oversized `| emit` projections on bound handles are rejected at preflight (and on computed pipelines at runtime) with a 1-line size/slice diagnostic. `| peek [n]` emits a bounded preview (head + tail for `Lines`, top rows for `Table`/`List`, sampled fields for `Record`) and passes the **full** underlying value unchanged, so `logs = @ro local.exec("...") | peek 5` previews in L1 while keeping the full handle in L2.
+* **Explicit L1 Projection (`| emit` & `| peek`):** Data enters the attention window left-to-right via `| emit [max_bytes]` (default `4096`, hard cap `65536`) or `| peek [n]` (default `5`). Oversized `| emit` projections on bound handles are rejected at preflight (and on computed pipelines at runtime) with exact byte counts and a 1-line slice diagnostic; when `x = expr | emit` exceeds the cap at runtime, `x` is salvaged in `FailureReceipt.salvaged_handles` so the agent can slice it without re-running `expr`. `| peek [n]` emits a bounded preview (head + tail for `Lines`, top rows for `Table`/`List`, sampled fields for `Record`) and passes the **full** underlying value unchanged, so `logs = @ro local.exec("...") | peek 5` previews in L1 while keeping the full handle in L2.
 * **Layer namespaces:** `l2.handles()` returns a `Table` of bound L2 handles and recipes; `l2.effects()` returns the append-only `effect_log` `Table`; `l3.zoom(...)`, `l3.search(...)`, and `l3.summaries()` inspect L3 cold history.
 
 ---
@@ -123,8 +123,8 @@ logs = @ro app.exec("cat /var/log/app.log")
 * `t.write(path, content, dry_run=false)` → `Exit` (`@compensable`; `@readonly` if `dry_run=true`)
 * `t.edit(path, old, new, dry_run=false, all=false)` or atomic multi-hunk `t.edit(path, [{old: ..., new: ...}], dry_run=false)` → compact unified-diff `Lines` (`@compensable`; `@readonly` if `dry_run=true`). All hunks are validated for exact match uniqueness before any bytes are written.
 * `t.ls(path=".")` → `Table(name, type, size, mode)` (`@readonly`)
-* `t.glob(pattern)` → `Table(path, type, size)` (`@readonly`, supports `**`, skips `.git` unless explicitly targeted)
-* `t.grep(pattern, path=".", glob="", context=0, before=0, after=0)` → `Table(path, line, text)` (`@readonly`; 0 matches returns an empty table with `exit=0`)
+* `t.glob(pattern)` → `Table(path, type, size)` (`@readonly`, supports `**` and `{a,b}` brace expansion, skips `.git` unless explicitly targeted)
+* `t.grep(pattern, path=".", glob="", context=0, before=0, after=0)` → `Table(path, line, text)` (`@readonly`; `glob` supports `{a,b}` brace expansion; 0 matches returns an empty table with `exit=0`)
 * `t.tools()` → `Table(name, path)` (`@readonly`; probes curated high-leverage CLI binaries installed on the target)
 * `t.cd(dir)` → immutable scoped `Target` (`@readonly`)
 
@@ -148,32 +148,40 @@ job = app.run("cargo test --release", timeout=60s, on_timeout="detach")
 
 ---
 
-## 6. Sub-Agents & Concurrency *(Target Contract — Pending Host Bridge in [`PLAN.md`](PLAN.md))*
+## 6. Sub-Agents & Concurrency
+
+Sub-agents follow a flat **trunk → branch** model (no nested sub-agents; shutting down trunk aborts all active branches). Every spawn primitive returns an immutable `Agent` handle immediately and streams its spawn request mid-cell to the host client (`pi`) so both background fan-out and same-cell `a = fork(...); a.wait()` work seamlessly. Unwaited branches deliver completion notifications back to trunk as steering messages (referencing trunk's bound handle name, waking trunk if idle or steering if working); agents already observed via `a.wait()`, `wait_all()`, or `wait_any()` suppress duplicate steering delivery.
 
 ### Spawn Primitives
-* **`fork(goal, budget=...)`** — Inherits the parent's exact L1 prefix (warm KV-cache hit) plus a **read-only snapshot** of parent L2 handles. Ideal for speculative branches and deep debugging where parent context is already paid for.
-* **`creature(goal, model=..., prompt=..., inputs={...}, budget=...)`** — Clean L1 slate, dedicated model/effort tier, and explicitly passed read-only L2 handles (`inputs`). Ideal for noisy log scanning, broad codebase reads, or specialized subtasks on cheaper models.
-* **`recall(agent_id, message)`** — Wakes a finished, timed-out, or failed sub-agent with **both** its L1 transcript and its frozen L2 handle table intact. Eliminates re-fetching and re-parsing when a follow-up question arises.
-* **Isolation Rule:** Sibling `fork`s and `creature`s never share mutable L2 state. All parent-child data transfer is immutable handle-passing.
+* **`fork(goal, inputs={}, timeout=5m, max_tokens=0)`** — Inherits trunk's exact L1 prefix (byte-identical system prompt + transcript up through the spawning `assistant` message, with a branch-specific `toolResult` handoff so trunk and branch diverge cleanly without fake user messages) plus a read-only clone of trunk's L2 handles and recipes (and any optional extra `inputs`).
+* **`creature(goal, model="", prompt="", inputs={}, timeout=5m, max_tokens=0)`** — Clean L1 slate, optional model selector and prompt addendum, and only the explicitly passed L2 `inputs={...}`.
+* **`recall(agent, message, inputs={}, model="", timeout=5m, max_tokens=0)`** — Spawns a fresh immutable `Agent` handle/ID continuing from a terminal agent's persisted `.jsonl` L1 transcript and cloned L2 handles (plus any new `inputs={...}`), keeping the prior `Agent` handle frozen forever.
+* **Isolation & Persistence:** Sibling branches never share mutable L2 state; all data transfer is immutable handle-passing. Every child L1 transcript is persisted under `~/.seki/sessions/<parent>/children/<id>.jsonl` (`a1.transcript`) so trunk can inspect derailed branches directly with `local.read(a1.transcript) | jsonl` and `recall` survives restarts. Sub-agents have full `seki` access, including `compact(...)` for their own context.
 
-### Split Return Channel
+### Inspecting & Waiting on `Agent` Handles
+* `a1.status()` → `Record(id, kind, status, narrative, transcript, tokens, duration)` (`@readonly`)
+* `a1.wait(timeout=5m)` → `Record(id, kind, status, narrative, export, salvage, effects, transcript, tokens, duration, timed_out)` (`@readonly`)
+* `wait_all(agents, timeout=5m)` → `Table(id, kind, status, narrative, tokens, duration)` (`@readonly`)
+* `wait_any(agents, timeout=5m)` → `Record(...)` (`@readonly`, wakes as soon as any branch returns, bails, or stops)
+* Field access on terminal `Agent` handles: `a1.id`, `a1.kind`, `a1.export`, `a1.salvage`, `a1.narrative`, `a1.rendered`, `a1.effects`, `a1.transcript`.
+
+### Split Return Channel & `bail`
 ```text
 return_parent(
   narrative="Container app OOMed 3 times since 04:12 UTC; heap capped at 2G.",
   export={ oom_lines: h2, stats: h3 },
-  template=null,   # optional inline rendering when text saves parent a call
-  bind={}          # zero-hallucination L2 value interpolation for template
+  status="completed",  # "completed" | "bailed" | "blocked" | "needs_input"
+  template=null,       # optional inline rendering when text saves trunk a call
+  bind={}              # zero-hallucination L2 value interpolation for template
 )
-```
-* **Pass-by-reference default:** Bulky types (`Lines`, `Table`, `Blob`) belong in `export`. Parent receives the narrative in L1 plus a 1-line schema summary (`child_1.export: { oom_lines: Lines(412), stats: Record }`) bound directly into parent L2.
-* **Sub-second preflight on return:** Validates placeholder bindings, export types, and narrative byte budget *before* closing the child. Violations bounce a 1-line fixable error back to the child.
-* **Opt-in verification:** `@readonly preview(template, bind)` is available if the child wants to check formatting within a subturn before committing `return_parent`, without adding a mandatory turn on the happy path.
-* **Partial Return on Failure:** If a sub-agent hits its budget, times out, or aborts, the runtime automatically emits a `PartialReturn` containing its last known state, its `salvaged_handles` (L2), and its `effects_committed` log—preserving the ability to `recall` or salvage directly from parent L2.
 
-### Optional Orchestra Inspection (Dormant by Default)
-Not injected into default workflows (strict parent-child trees remain the norm), but exposed by the daemon if needed:
-* `orchestra.ls()` → `@readonly Table(id, parent, status, goal, tokens)`
-* `orchestra.msg(id, text)` → async inbox message delivery
+bail("Cannot access prod DB credentials; need read-only DSN.", export={ partial: h1 })
+```
+* **Pass-by-reference default:** Bulky types (`Lines`, `Table`, `Blob`) belong in `export`. Trunk receives the concise narrative in L1 plus a 1-line schema summary (`a1.export: { oom_lines: Lines(412), stats: Record }`) bound directly into trunk L2.
+* **First-class early exit (`bail`):** `bail(reason, export={...})` is explicit sugar for `return_parent(narrative=reason, export=export, status="bailed")`, giving branches clear permission to stop early on blockers, impossibilities, or questions so trunk can inspect `a1.salvage` and `recall(a1, ...)` with answers.
+* **Sub-second preflight on return:** Validates placeholder bindings, export types, status values, and the 4,096-byte narrative cap *before* closing the branch. Violations bounce a 1-line fixable error back to the branch without closing it.
+* **Opt-in verification:** `@ro preview(template, bind)` validates and renders a template within a subturn before committing `return_parent`.
+* **Partial Return (`stopped` / `timed_out` / `aborted` / `failed`):** Clean `completed` returns expose explicit `a1.export` and omit noisy inherited handles from `a1.salvage`. If a branch stops without calling `return_parent` or `bail`, its status is `"stopped"` with its last assistant message as `narrative` and all of its L2 handles in `a1.salvage` (plus `a1.effects`). Token reporting and `max_tokens` enforcement measure only the branch's incremental delta tokens (excluding inherited `fork`/`recall` prefix totals): if `max_tokens` hits, the host steers the branch once to wrap up via `return_parent`/`bail` before aborting; on hard `timeout`, the branch aborts directly to `PartialReturn` (`timed_out`) with full `salvage` and `effects`. When trunk exits while branches are running, active branches abort; on `pi --resume`, the host reconciles any orphaned or undelivered aborted branches and queues their handle/salvage notices for trunk's next turn (`deliverAs: "nextTurn"`, no unprompted auto-resume).
 
 ---
 
