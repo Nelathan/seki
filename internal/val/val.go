@@ -135,7 +135,17 @@ type TableVal struct {
 
 func (t *TableVal) Kind() Kind { return KindTable }
 func (t *TableVal) Summary() string {
-	return fmt.Sprintf("Table(%s rows, %d cols)", FormatComma(len(t.Rows)), len(t.Columns))
+	if len(t.Columns) == 0 {
+		return fmt.Sprintf("Table(%s rows, 0 cols)", FormatComma(len(t.Rows)))
+	}
+	const maxCols = 8
+	cols := t.Columns
+	suffix := ""
+	if len(cols) > maxCols {
+		suffix = fmt.Sprintf(", +%d more", len(cols)-maxCols)
+		cols = cols[:maxCols]
+	}
+	return fmt.Sprintf("Table(%s rows: %s%s)", FormatComma(len(t.Rows)), strings.Join(cols, ", "), suffix)
 }
 func (t *TableVal) Project() []byte {
 	var buf bytes.Buffer
@@ -211,7 +221,17 @@ func NewRecord(order []string, fields map[string]Value) *RecordVal {
 
 func (r *RecordVal) Kind() Kind { return KindRecord }
 func (r *RecordVal) Summary() string {
-	return fmt.Sprintf("Record(%d fields)", len(r.Fields))
+	if len(r.Order) == 0 {
+		return fmt.Sprintf("Record(%d fields)", len(r.Fields))
+	}
+	const maxKeys = 8
+	keys := r.Order
+	suffix := ""
+	if len(keys) > maxKeys {
+		suffix = fmt.Sprintf(", +%d more", len(keys)-maxKeys)
+		keys = keys[:maxKeys]
+	}
+	return fmt.Sprintf("Record(%d fields: %s%s)", len(r.Fields), strings.Join(keys, ", "), suffix)
 }
 func (r *RecordVal) Project() []byte {
 	var buf bytes.Buffer
@@ -362,8 +382,14 @@ func (*TargetVal) isValue()          {}
 
 type StringVal struct{ V string }
 
-func (s *StringVal) Kind() Kind      { return KindString }
-func (s *StringVal) Summary() string { return fmt.Sprintf("String(%d B)", len(s.V)) }
+func (s *StringVal) Kind() Kind { return KindString }
+func (s *StringVal) Summary() string {
+	if len(s.V) > 0 && len(s.V) <= 120 {
+		inline := strings.ReplaceAll(strings.ReplaceAll(s.V, "\r\n", "\\n"), "\n", "\\n")
+		return fmt.Sprintf("String(%d B: %q)", len(s.V), inline)
+	}
+	return fmt.Sprintf("String(%d B)", len(s.V))
+}
 func (s *StringVal) Project() []byte { return []byte(s.V) }
 func (*StringVal) isValue()          {}
 

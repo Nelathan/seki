@@ -330,6 +330,76 @@ func tailPreview(v val.Value, maxLines, maxBytes int) string {
 	return text
 }
 
+func formatPeek(v val.Value, n, maxBytes int) string {
+	if n <= 0 {
+		n = 5
+	}
+	var out string
+	switch x := v.(type) {
+	case *val.LinesVal:
+		total := len(x.Lines)
+		if total <= 2*n {
+			out = strings.Join(x.Lines, "\n")
+		} else {
+			var sb strings.Builder
+			for i := 0; i < n; i++ {
+				sb.WriteString(x.Lines[i])
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(fmt.Sprintf("... (%d lines omitted; %d total) ...\n", total-2*n, total))
+			for i := total - n; i < total; i++ {
+				if i > total-n {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(x.Lines[i])
+			}
+			out = sb.String()
+		}
+	case *val.TableVal:
+		total := len(x.Rows)
+		if total <= n {
+			out = string(x.Project())
+		} else {
+			sub := &val.TableVal{Columns: x.Columns, Rows: x.Rows[:n]}
+			out = string(sub.Project()) + fmt.Sprintf("\n... (%d more rows; %d total)", total-n, total)
+		}
+	case *val.ListVal:
+		total := len(x.Items)
+		if total <= n {
+			out = string(x.Project())
+		} else {
+			parts := make([]string, n)
+			for i := 0; i < n; i++ {
+				parts[i] = val.ScalarString(x.Items[i])
+			}
+			out = "[" + strings.Join(parts, ", ") + fmt.Sprintf(", ... (%d more items)]", total-n)
+		}
+	case *val.RecordVal:
+		limit := n * 2
+		if len(x.Order) <= limit {
+			out = string(x.Project())
+		} else {
+			var sb strings.Builder
+			sb.WriteString("{ ")
+			for i := 0; i < limit; i++ {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				k := x.Order[i]
+				sb.WriteString(k + ": " + val.ScalarString(x.Fields[k]))
+			}
+			sb.WriteString(fmt.Sprintf(", ... (+%d more fields) }", len(x.Order)-limit))
+			out = sb.String()
+		}
+	default:
+		out = string(v.Project())
+	}
+	if len(out) > maxBytes {
+		out = out[:maxBytes] + fmt.Sprintf("\n... (truncated at %s; slice in L2 for more)", val.FormatBytes(maxBytes))
+	}
+	return out
+}
+
 func exprLabel(e lang.Expr) string {
 	switch x := e.(type) {
 	case *lang.IdentExpr:
@@ -593,6 +663,42 @@ func (ev *Evaluator) evalArgs(ctx context.Context, turn, step int, args []lang.A
 func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	// Builtin function call
 	if id, ok := call.Callee.(*lang.IdentExpr); ok {
+		if id.Name == "peek" {
+			if len(call.Args) < 1 {
+				return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("peek(expr, n=5) requires an expression")
+			}
+			targetVal, ex, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, call.Args[0].Value)
+			if err != nil {
+				return targetVal, ex, efClass, nil, effs, err
+			}
+			n := 5
+			if len(call.Args) > 1 {
+				pos, kw, ef2, err := ev.evalArgs(ctx, turn, step, call.Args[1:])
+				effs = append(effs, ef2...)
+				if err != nil {
+					return nil, ex, efClass, nil, effs, err
+				}
+				if len(pos) >= 1 {
+					if iv, ok := pos[0].(*val.IntVal); ok && iv.V > 0 {
+						n = int(iv.V)
+					}
+				}
+				if nv, ok := kw["n"]; ok {
+					if iv, ok := nv.(*val.IntVal); ok && iv.V > 0 {
+						n = int(iv.V)
+					}
+				}
+			}
+			previewText := formatPeek(targetVal, n, preflight.DefaultEmitMaxBytes)
+			lbl := exprLabel(call.Args[0].Value)
+			if lbl != "" {
+				lbl = "peek(" + lbl + ")"
+			} else {
+				lbl = "peek"
+			}
+			return targetVal, ex, efClass, &EmitOutput{Label: lbl, Text: previewText}, effs, nil
+		}
+
 		pos, kw, effs, err := ev.evalArgs(ctx, turn, step, call.Args)
 		if err != nil {
 			return nil, nil, val.EffectReadonly, nil, effs, err

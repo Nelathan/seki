@@ -668,3 +668,43 @@ emit(job.tail(10, stream="stderr"))
 		t.Fatalf("unexpected job.tail stream emits: %+v", rJob.Emits)
 	}
 }
+
+func TestStructuralReceiptPeeksAndPeekBuiltin(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "f1.txt"), []byte("hi\n"), 0o644)
+
+	res := ev.EvalCellWithCwd(ctx, `
+host = local()
+tbl = host.ls(".")
+rec = { service: "billing", mem_mb: 2048 }
+short = "ready"
+logs = peek(host.exec("seq 1 20", effect="@readonly"), 2)
+emit(logs | count)
+`, dir)
+	if res.Failure != nil {
+		t.Fatalf("peek test failed: %s", res.Failure.Format())
+	}
+	if !strings.Contains(res.Receipts[1], "Table(1 rows: name, type, size, mode)") {
+		t.Fatalf("expected inline table columns in receipt, got: %s", res.Receipts[1])
+	}
+	if !strings.Contains(res.Receipts[2], "Record(2 fields: service, mem_mb)") {
+		t.Fatalf("expected inline record keys in receipt, got: %s", res.Receipts[2])
+	}
+	if !strings.Contains(res.Receipts[3], `String(5 B: "ready")`) {
+		t.Fatalf("expected inline short string in receipt, got: %s", res.Receipts[3])
+	}
+	if !strings.Contains(res.Receipts[4], "logs: Lines(20 lines,") {
+		t.Fatalf("expected full 20-line handle bound in L2, got: %s", res.Receipts[4])
+	}
+	if len(res.Emits) != 2 {
+		t.Fatalf("expected 2 emits (peek + count), got %d", len(res.Emits))
+	}
+	if !strings.Contains(res.Emits[0].Text, "1\n2\n... (16 lines omitted; 20 total) ...\n19\n20") {
+		t.Fatalf("unexpected peek preview: %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "20" {
+		t.Fatalf("expected full 20 lines retained in L2 after peek, got: %q", res.Emits[1].Text)
+	}
+}

@@ -27,6 +27,7 @@ var builtinFuncs = map[string]val.Kind{
 	"local":   val.KindTarget,
 	"ssh":     val.KindTarget,
 	"emit":    val.KindNone,
+	"peek":    val.KindNone,
 	"fail":    val.KindNone,
 	"compact": val.KindRecord,
 	"preview": val.KindString,
@@ -471,6 +472,22 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				Span:    call.Span,
 				Message: fmt.Sprintf("unknown function %q%s; run `seki guide` for built-in primitives", callee.Name, hint),
 			}
+		}
+		if callee.Name == "peek" {
+			if len(call.Args) == 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: "peek() requires an expression: peek(expr, n=5)",
+				}
+			}
+			// peek returns the underlying expression's full type so `x = peek(host.exec(...), 5)`
+			// binds the full Lines/Table/Record handle in L2 while projecting a preview to L1.
+			innerKind, err := checkExpr(step, call.Args[0].Value, scope, recipes, false)
+			if err != nil {
+				return "", err
+			}
+			return innerKind, nil
 		}
 		if callee.Name == "emit" {
 			if len(call.Args) == 0 {
