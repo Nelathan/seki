@@ -83,7 +83,14 @@ func NewRunner(stateDir string) *Runner {
 }
 
 func (r *Runner) isPureLocal(t *val.TargetVal) bool {
-	return len(t.Hops) == 1 && t.Hops[0].Kind == "local"
+	return t.IsPureLocal()
+}
+
+func resolveLocalPath(t *val.TargetVal, p string) string {
+	if filepath.IsAbs(p) || t.WorkDir == "" {
+		return p
+	}
+	return filepath.Join(t.WorkDir, p)
 }
 
 // buildCommand constructs an *exec.Cmd across local/ssh/ct/docker hops without
@@ -91,8 +98,15 @@ func (r *Runner) isPureLocal(t *val.TargetVal) bool {
 func (r *Runner) buildCommand(ctx context.Context, t *val.TargetVal, shellCmd string) *exec.Cmd {
 	if r.isPureLocal(t) {
 		cmd := exec.CommandContext(ctx, "sh", "-c", shellCmd)
+		if t.WorkDir != "" {
+			cmd.Dir = t.WorkDir
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd
+	}
+
+	if t.WorkDir != "" {
+		shellCmd = "cd -- " + shellQuote(t.WorkDir) + " && " + shellCmd
 	}
 
 	var argv []string
@@ -393,7 +407,8 @@ func (r *Runner) JobKill(id string) (*val.ExitVal, error) {
 func (r *Runner) Read(ctx context.Context, target *val.TargetVal, path string) (*val.LinesVal, *val.ExitVal, error) {
 	start := time.Now()
 	if r.isPureLocal(target) {
-		data, err := os.ReadFile(path)
+		fullPath := resolveLocalPath(target, path)
+		data, err := os.ReadFile(fullPath)
 		dur := time.Since(start)
 		if err != nil {
 			return nil, &val.ExitVal{Code: 1, Duration: dur, Effect: val.EffectReadonly}, err
@@ -413,16 +428,17 @@ func (r *Runner) Write(ctx context.Context, target *val.TargetVal, path, content
 	start := time.Now()
 	undo := fmt.Sprintf("rm -f %s", shellQuote(path))
 	if r.isPureLocal(target) {
-		if _, err := os.Stat(path); err == nil {
+		fullPath := resolveLocalPath(target, path)
+		if _, err := os.Stat(fullPath); err == nil {
 			undo = fmt.Sprintf("restore previous %s", path)
 		}
 		if dryRun {
 			return &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectReadonly}, undo, nil
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			return nil, undo, err
 		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
 			return nil, undo, err
 		}
 		return &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectCompensable}, undo, nil
@@ -449,7 +465,8 @@ func (r *Runner) Ls(ctx context.Context, target *val.TargetVal, path string) (*v
 	}
 	start := time.Now()
 	if r.isPureLocal(target) {
-		entries, err := os.ReadDir(path)
+		fullPath := resolveLocalPath(target, path)
+		entries, err := os.ReadDir(fullPath)
 		dur := time.Since(start)
 		if err != nil {
 			return nil, &val.ExitVal{Code: 1, Duration: dur, Effect: val.EffectReadonly}, err
@@ -495,11 +512,13 @@ func (r *Runner) Ls(ctx context.Context, target *val.TargetVal, path string) (*v
 func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string) (*val.TableVal, *val.ExitVal, error) {
 	start := time.Now()
 	if r.isPureLocal(target) {
-		root, relPat := splitGlobRoot(pattern)
+		rawRoot, relPat := splitGlobRoot(pattern)
+		walkRoot := resolveLocalPath(target, rawRoot)
+		isAbsPat := filepath.IsAbs(pattern)
 		includeGit := strings.Contains(filepath.ToSlash(pattern), ".git")
 		cols := []string{"path", "type", "size"}
 		var rows []map[string]val.Value
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return nil // skip unreadable subdirs
 			}
@@ -509,7 +528,7 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 			if !includeGit && d.IsDir() && d.Name() == ".git" {
 				return filepath.SkipDir
 			}
-			rel, err := filepath.Rel(root, p)
+			rel, err := filepath.Rel(walkRoot, p)
 			if err != nil || rel == "." {
 				return nil
 			}
@@ -527,8 +546,14 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 			} else if info.Mode()&os.ModeSymlink != 0 {
 				typ = "symlink"
 			}
+			displayPath := filepath.ToSlash(p)
+			if !isAbsPat && target.WorkDir != "" {
+				if relToWork, err := filepath.Rel(target.WorkDir, p); err == nil {
+					displayPath = filepath.ToSlash(relToWork)
+				}
+			}
 			rows = append(rows, map[string]val.Value{
-				"path": &val.StringVal{V: filepath.ToSlash(p)},
+				"path": &val.StringVal{V: displayPath},
 				"type": &val.StringVal{V: typ},
 				"size": &val.IntVal{V: info.Size()},
 			})

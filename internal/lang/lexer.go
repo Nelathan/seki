@@ -86,53 +86,54 @@ func Tokenize(src string) ([]Token, error) {
 			continue
 		}
 
-		// Strings (double or single quoted)
-		if ch == '"' || ch == '\'' {
-			quote := advance()
-			var sb strings.Builder
-			closed := false
-			for i < n {
-				c := advance()
-				if c == quote {
-					closed = true
-					break
-				}
-				if c == '\\' {
-					if i >= n {
-						return nil, fmt.Errorf("%s: unterminated escape sequence in string; close with %c", sp, quote)
-					}
-					esc := advance()
-					switch esc {
-					case 'n':
-						sb.WriteByte('\n')
-					case 't':
-						sb.WriteByte('\t')
-					case 'r':
-						sb.WriteByte('\r')
-					case '\\':
-						sb.WriteByte('\\')
-					case '"':
-						sb.WriteByte('"')
-					case '\'':
-						sb.WriteByte('\'')
-					default:
-						sb.WriteByte('\\')
-						sb.WriteByte(esc)
-					}
-					continue
-				}
-				sb.WriteByte(c)
+		// Raw string prefix: r"...", r'...', r"""...""", r'''...'''
+		if ch == 'r' && i+1 < n && (src[i+1] == '"' || src[i+1] == '\'') {
+			advance() // consume 'r'
+			tok, err := lexString(src, &i, &line, &col, sp, true)
+			if err != nil {
+				return nil, err
 			}
-			if !closed {
-				return nil, fmt.Errorf("%s: unterminated string literal; add closing %c", sp, quote)
-			}
-			tokens = append(tokens, Token{Kind: TokString, Text: sb.String(), Span: sp})
+			tokens = append(tokens, tok)
 			continue
 		}
 
-		// Numbers (int or float, optional leading minus handled when followed by digit)
-		if ch >= '0' && ch <= '9' {
+		// Strings (double, single, triple-quoted multiline)
+		if ch == '"' || ch == '\'' {
+			tok, err := lexString(src, &i, &line, &col, sp, false)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, tok)
+			continue
+		}
+
+		// Backtick raw multiline strings (`...`)
+		if ch == '`' {
+			advance()
 			start := i
+			closed := false
+			for i < n {
+				if src[i] == '`' {
+					closed = true
+					break
+				}
+				advance()
+			}
+			if !closed {
+				return nil, fmt.Errorf("%s: unterminated raw string literal; add closing '`'", sp)
+			}
+			text := src[start:i]
+			advance() // consume closing '`'
+			tokens = append(tokens, Token{Kind: TokString, Text: text, Span: sp})
+			continue
+		}
+
+		// Numbers (int or float, including optional leading minus when followed by digit)
+		if (ch >= '0' && ch <= '9') || (ch == '-' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9') {
+			start := i
+			if ch == '-' {
+				advance()
+			}
 			isFloat := false
 			for i < n && src[i] >= '0' && src[i] <= '9' {
 				advance()
@@ -234,4 +235,87 @@ func Tokenize(src string) ([]Token, error) {
 
 	tokens = append(tokens, Token{Kind: TokEOF, Span: Span{Line: line, Col: col}})
 	return tokens, nil
+}
+
+func lexString(src string, idx, line, col *int, sp Span, raw bool) (Token, error) {
+	n := len(src)
+	advance := func() byte {
+		ch := src[*idx]
+		*idx++
+		if ch == '\n' {
+			*line++
+			*col = 1
+		} else {
+			*col++
+		}
+		return ch
+	}
+
+	quote := advance()
+	triple := false
+	if *idx+1 < n && src[*idx] == quote && src[*idx+1] == quote {
+		triple = true
+		advance()
+		advance()
+		// Strip one optional immediate newline after opening triple-quote.
+		if *idx < n && src[*idx] == '\r' && *idx+1 < n && src[*idx+1] == '\n' {
+			advance()
+			advance()
+		} else if *idx < n && src[*idx] == '\n' {
+			advance()
+		}
+	}
+
+	var sb strings.Builder
+	closed := false
+	for *idx < n {
+		if triple {
+			if src[*idx] == quote && *idx+2 < n && src[*idx+1] == quote && src[*idx+2] == quote {
+				advance()
+				advance()
+				advance()
+				closed = true
+				break
+			}
+		} else if src[*idx] == quote {
+			advance()
+			closed = true
+			break
+		}
+
+		c := advance()
+		if !raw && c == '\\' {
+			if *idx >= n {
+				return Token{}, fmt.Errorf("%s: unterminated escape sequence in string; close with %c", sp, quote)
+			}
+			esc := advance()
+			switch esc {
+			case 'n':
+				sb.WriteByte('\n')
+			case 't':
+				sb.WriteByte('\t')
+			case 'r':
+				sb.WriteByte('\r')
+			case '\\':
+				sb.WriteByte('\\')
+			case '"':
+				sb.WriteByte('"')
+			case '\'':
+				sb.WriteByte('\'')
+			default:
+				sb.WriteByte('\\')
+				sb.WriteByte(esc)
+			}
+			continue
+		}
+		sb.WriteByte(c)
+	}
+	if !closed {
+		if triple {
+			delim := string([]byte{quote, quote, quote})
+			return Token{}, fmt.Errorf("%s: unterminated triple-quoted string literal; add closing %s", sp, delim)
+		}
+		return Token{}, fmt.Errorf("%s: unterminated string literal; add closing %c", sp, quote)
+	}
+	return Token{Kind: TokString, Text: sb.String(), Span: sp}, nil
 }

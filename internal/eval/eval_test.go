@@ -277,3 +277,54 @@ x = host.exec("echo nope", effect="@bogus")
 		t.Fatalf("expected preflight error for invalid effect, got: %+v", resBad.Failure)
 	}
 }
+
+func TestNegativeIndicesMultilineStringsAndTargetCd(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "hello.txt"), []byte("one\ntwo\nthree\nfour\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := ev.EvalCellWithCwd(ctx, `
+root = local()
+sub = root.cd("nested")
+f = sub.read("hello.txt")
+emit(f[-1])
+emit(f[-2:])
+tri = """
+line "a"
+line 'b'
+"""
+raw = r"""C:\path\n\t"""
+bt = `+"`backtick\nraw\\n`"+`
+emit(tri)
+emit(raw)
+emit(bt)
+`, dir)
+	if res.Failure != nil {
+		t.Fatalf("unexpected failure: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 5 {
+		t.Fatalf("expected 5 emits, got %d", len(res.Emits))
+	}
+	if res.Emits[0].Text != "four" {
+		t.Fatalf("expected f[-1] == 'four', got %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "three\nfour" {
+		t.Fatalf("expected f[-2:] == 'three\\nfour', got %q", res.Emits[1].Text)
+	}
+	if res.Emits[2].Text != "line \"a\"\nline 'b'\n" {
+		t.Fatalf("unexpected triple-quoted string: %q", res.Emits[2].Text)
+	}
+	if res.Emits[3].Text != `C:\path\n\t` {
+		t.Fatalf("unexpected raw triple-quoted string: %q", res.Emits[3].Text)
+	}
+	if res.Emits[4].Text != "backtick\nraw\\n" {
+		t.Fatalf("unexpected backtick raw string: %q", res.Emits[4].Text)
+	}
+}

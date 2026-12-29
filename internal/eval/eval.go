@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -79,8 +80,9 @@ type CellResult struct {
 
 // Evaluator executes parsed cells against a SessionStore and Runner.
 type Evaluator struct {
-	Store  *store.SessionStore
-	Runner *exec.Runner
+	Store      *store.SessionStore
+	Runner     *exec.Runner
+	currentCwd string
 }
 
 func New(st *store.SessionStore, r *exec.Runner) *Evaluator {
@@ -89,6 +91,14 @@ func New(st *store.SessionStore, r *exec.Runner) *Evaluator {
 
 // EvalCell parses, preflight-checks, and runs a cell with roll-forward salvage.
 func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
+	return ev.EvalCellWithCwd(ctx, src, "")
+}
+
+// EvalCellWithCwd evaluates a cell with an explicit caller working directory so
+// a shared persistent daemon resolves relative paths and local() targets in the
+// caller's directory.
+func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *CellResult {
+	ev.currentCwd = cwd
 	turn := ev.Store.NextTurn()
 	res := &CellResult{Turn: turn}
 
@@ -496,7 +506,17 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 		}
 		switch id.Name {
 		case "local":
-			return val.LocalTarget(), nil, val.EffectReadonly, nil, effs, nil
+			dir := ev.currentCwd
+			if len(pos) >= 1 {
+				argDir := val.ScalarString(pos[0])
+				if !filepath.IsAbs(argDir) && dir != "" {
+					dir = filepath.Join(dir, argDir)
+				} else {
+					dir = argDir
+				}
+				dir = filepath.Clean(dir)
+			}
+			return val.LocalTargetAt(dir), nil, val.EffectReadonly, nil, effs, nil
 		case "ssh":
 			if len(pos) < 1 {
 				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("ssh(host) requires a host string")
@@ -655,6 +675,11 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 
 func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	switch method {
+	case "cd":
+		if len(pos) < 1 {
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.cd(dir) requires a directory path")
+		}
+		return target.WithDir(val.ScalarString(pos[0])), nil, val.EffectReadonly, nil, effs, nil
 	case "ct":
 		if len(pos) < 1 {
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.ct(id) requires a container ID")

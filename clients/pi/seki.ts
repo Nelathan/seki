@@ -60,8 +60,13 @@ async function fetchGuide(): Promise<string> {
 	return stdout.trim();
 }
 
-async function evalCell(sessionId: string, cell: string, signal?: AbortSignal): Promise<SekiResponse> {
-	const args = ["eval", "--session", sessionId, "--json", "-"];
+async function evalCell(
+	sessionId: string,
+	cell: string,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<SekiResponse> {
+	const args = ["eval", "--session", sessionId, "--cwd", cwd, "--json", "-"];
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			sekiBin(),
@@ -106,12 +111,16 @@ function formatResponse(resp: SekiResponse): string {
 }
 
 function stripCommentsAndStrings(cell: string): string {
-	// Replace comments and quoted string contents so grepping for "@irreversible"
-	// or ".kill(" inside strings does not falsely trigger the approval gate.
+	// Replace comments and quoted string contents (including triple-quoted and
+	// backtick raw strings) so grepping for "@irreversible" or ".kill(" inside
+	// strings does not falsely trigger the approval gate.
 	return cell
 		.replace(/#[^\n]*/g, "")
-		.replace(/"(?:\\.|[^"\\])*"/g, '""')
-		.replace(/'(?:\\.|[^'\\])*'/g, "''");
+		.replace(/r?"""[\s\S]*?"""/g, '""')
+		.replace(/r?'''[\s\S]*?'''/g, "''")
+		.replace(/`[\s\S]*?`/g, '""')
+		.replace(/r?"(?:\\.|[^"\\])*"/g, '""')
+		.replace(/r?'(?:\\.|[^'\\])*'/g, "''");
 }
 
 function hasIrreversibleIntent(cell: string): boolean {
@@ -156,8 +165,9 @@ export default function sekiExtension(pi: ExtensionAPI) {
 			}
 
 			const sid = sessionIdFor(ctx);
+			const cwd = ctx.cwd || process.cwd();
 			try {
-				const resp = await evalCell(sid, params.cell, signal);
+				const resp = await evalCell(sid, params.cell, cwd, signal);
 				const text = formatResponse(resp);
 				if (resp.turn) {
 					ctx.ui.setStatus("seki", `seki: turn ${resp.turn}`);
@@ -206,7 +216,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("seki-handles", {
 		description: "Show bound L2 handles in the current seki session",
 		handler: async (_args, ctx) => {
-			const resp = await evalCell(sessionIdFor(ctx), "emit(handles())");
+			const resp = await evalCell(sessionIdFor(ctx), "emit(handles())", ctx.cwd || process.cwd());
 			ctx.ui.notify(formatResponse(resp), "info");
 		},
 	});
@@ -214,7 +224,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("seki-effects", {
 		description: "Show the append-only effect_log for the current seki session",
 		handler: async (_args, ctx) => {
-			const resp = await evalCell(sessionIdFor(ctx), "emit(effects())");
+			const resp = await evalCell(sessionIdFor(ctx), "emit(effects())", ctx.cwd || process.cwd());
 			ctx.ui.notify(formatResponse(resp), "info");
 		},
 	});

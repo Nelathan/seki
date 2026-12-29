@@ -25,6 +25,7 @@ type Request struct {
 	Method  string `json:"method"`            // "ping", "eval", "sessions", "shutdown"
 	Session string `json:"session,omitempty"` // defaults to "default"
 	Cell    string `json:"cell,omitempty"`
+	Cwd     string `json:"cwd,omitempty"` // caller working directory for local()
 }
 
 // Response is a newline-delimited JSON-RPC response.
@@ -225,7 +226,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request) Response {
 	case "eval":
 		sess := s.getOrCreateSession(req.Session)
 		sess.mu.Lock()
-		res := sess.eval.EvalCell(ctx, req.Cell)
+		res := sess.eval.EvalCellWithCwd(ctx, req.Cell, req.Cwd)
 		sess.mu.Unlock()
 
 		resp := Response{

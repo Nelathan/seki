@@ -35,6 +35,7 @@ var builtinFuncs = map[string]val.Kind{
 }
 
 var targetMethods = map[string]val.Kind{
+	"cd":     val.KindTarget,
 	"ct":     val.KindTarget,
 	"docker": val.KindTarget,
 	"exec":   val.KindLines,

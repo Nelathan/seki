@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,11 +272,20 @@ type TargetHop struct {
 }
 
 type TargetVal struct {
-	Hops []TargetHop
+	Hops    []TargetHop
+	WorkDir string
 }
 
 func LocalTarget() *TargetVal {
 	return &TargetVal{Hops: []TargetHop{{Kind: "local"}}}
+}
+
+func LocalTargetAt(dir string) *TargetVal {
+	return &TargetVal{Hops: []TargetHop{{Kind: "local"}}, WorkDir: dir}
+}
+
+func (t *TargetVal) IsPureLocal() bool {
+	return len(t.Hops) == 1 && t.Hops[0].Kind == "local"
 }
 
 func (t *TargetVal) WithHop(kind, arg string) *TargetVal {
@@ -282,6 +293,24 @@ func (t *TargetVal) WithHop(kind, arg string) *TargetVal {
 	copy(hops, t.Hops)
 	hops[len(t.Hops)] = TargetHop{Kind: kind, Arg: arg}
 	return &TargetVal{Hops: hops}
+}
+
+func (t *TargetVal) WithDir(dir string) *TargetVal {
+	hops := make([]TargetHop, len(t.Hops))
+	copy(hops, t.Hops)
+	nextDir := dir
+	if t.IsPureLocal() {
+		if !filepath.IsAbs(dir) && t.WorkDir != "" {
+			nextDir = filepath.Join(t.WorkDir, dir)
+		}
+		nextDir = filepath.Clean(nextDir)
+	} else {
+		if !strings.HasPrefix(dir, "/") && t.WorkDir != "" {
+			nextDir = path.Join(t.WorkDir, dir)
+		}
+		nextDir = path.Clean(nextDir)
+	}
+	return &TargetVal{Hops: hops, WorkDir: nextDir}
 }
 
 func (t *TargetVal) Describe() string {
@@ -293,7 +322,11 @@ func (t *TargetVal) Describe() string {
 			parts[i] = h.Kind + ":" + h.Arg
 		}
 	}
-	return strings.Join(parts, " -> ")
+	desc := strings.Join(parts, " -> ")
+	if t.WorkDir != "" {
+		desc += " @ " + t.WorkDir
+	}
+	return desc
 }
 
 func (t *TargetVal) Kind() Kind      { return KindTarget }
