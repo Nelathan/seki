@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+.python-version
+.pytest_cache/
+.ruff_cache/
+
+# Rust
+target/
+
+# Build & logs
+build/
+dist/
+*.log
+
+# OS & editors
+.DS_Store
+.idea/
+.vscode/
