@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/Nelathan/seki/internal/daemon"
+	sekiexec "github.com/Nelathan/seki/internal/exec"
 	"github.com/Nelathan/seki/internal/guide"
 )
 
@@ -27,6 +28,8 @@ func main() {
 	switch sub {
 	case "guide":
 		fmt.Print(guide.Text)
+	case "tools":
+		runTools(args)
 	case "daemon":
 		runDaemon(args)
 	case "eval":
@@ -48,6 +51,7 @@ func printUsage() {
 
 Usage:
   seki guide                             Print the self-describing language & runtime guide
+  seki tools [--brief]                   List available high-leverage local CLI tools
   seki eval [--session ID] [cell | -]    Evaluate a cell (auto-starts daemon if needed)
   seki daemon [--sock PATH]              Run persistent daemon in foreground
   seki sessions [--sock PATH]            List active daemon sessions
@@ -55,11 +59,37 @@ Usage:
 `)
 }
 
+func runTools(args []string) {
+	fs := flag.NewFlagSet("tools", flag.ExitOnError)
+	brief := fs.Bool("brief", false, "print a single comma-separated summary line")
+	_ = fs.Parse(args)
+
+	tools := sekiexec.ProbeLocalTools()
+	if *brief {
+		if line := sekiexec.FormatToolsBrief(tools); line != "" {
+			fmt.Println(line)
+		}
+		return
+	}
+	for _, t := range tools {
+		fmt.Printf("%s\t%s\n", t.Name, t.Path)
+	}
+}
+
 func runDaemon(args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	sock := fs.String("sock", daemon.DefaultSockPath(), "unix socket path")
 	stateDir := fs.String("state", daemon.DefaultStateDir(), "state directory")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		extra := fs.Arg(0)
+		if extra == "stop" {
+			fmt.Fprintln(os.Stderr, `seki daemon: unexpected argument "stop" (did you mean: seki stop?)`)
+		} else {
+			fmt.Fprintf(os.Stderr, "seki daemon: unexpected argument %q (usage: seki daemon [--sock PATH] [--state DIR])\n", extra)
+		}
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

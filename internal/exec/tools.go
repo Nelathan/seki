@@ -1,0 +1,102 @@
+package exec
+
+import (
+	"context"
+	osexec "os/exec"
+	"strings"
+	"time"
+
+	"github.com/Nelathan/seki/internal/val"
+)
+
+// CuratedTools lists high-leverage CLI binaries probed by `t.tools()` and
+// `seki tools --brief`. Uses `ast-grep` explicitly so Linux shadow-utils
+// `/usr/bin/sg` never triggers a false positive.
+var CuratedTools = []string{
+	"rg",
+	"fd",
+	"jq",
+	"yq",
+	"ast-grep",
+	"duckdb",
+	"sqlite3",
+	"jc",
+	"tokei",
+	"mlr",
+	"difft",
+	"hyperfine",
+	"ctags",
+	"gh",
+	"git",
+	"docker",
+	"python3",
+	"uv",
+}
+
+// ToolInfo is one discovered executable on a Target.
+type ToolInfo struct {
+	Name string
+	Path string
+}
+
+// ProbeLocalTools checks CuratedTools against the local PATH without spawning a shell.
+func ProbeLocalTools() []ToolInfo {
+	out := make([]ToolInfo, 0, len(CuratedTools))
+	for _, name := range CuratedTools {
+		if p, err := osexec.LookPath(name); err == nil {
+			out = append(out, ToolInfo{Name: name, Path: p})
+		}
+	}
+	return out
+}
+
+// FormatToolsBrief renders a single compact static line of available tool names.
+func FormatToolsBrief(tools []ToolInfo) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	names := make([]string, len(tools))
+	for i, t := range tools {
+		names[i] = t.Name
+	}
+	return "Local tools: " + strings.Join(names, ", ")
+}
+
+func toolsTable(tools []ToolInfo) *val.TableVal {
+	rows := make([]map[string]val.Value, 0, len(tools))
+	for _, t := range tools {
+		rows = append(rows, map[string]val.Value{
+			"name": &val.StringVal{V: t.Name},
+			"path": &val.StringVal{V: t.Path},
+		})
+	}
+	return &val.TableVal{
+		Columns: []string{"name", "path"},
+		Rows:    rows,
+	}
+}
+
+// Tools probes CuratedTools on a local or remote Target and returns Table(name, path).
+func (r *Runner) Tools(ctx context.Context, target *val.TargetVal) (*val.TableVal, *val.ExitVal, error) {
+	start := time.Now()
+	if target.IsPureLocal() {
+		tbl := toolsTable(ProbeLocalTools())
+		return tbl, &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectReadonly}, nil
+	}
+
+	probe := "for t in " + strings.Join(CuratedTools, " ") + `; do p=$(command -v "$t" 2>/dev/null) && printf '%s\t%s\n' "$t" "$p"; done; true`
+	v, ex, err := r.Exec(ctx, target, probe, 15*time.Second, "kill", val.EffectReadonly, false)
+	if err != nil {
+		return nil, ex, err
+	}
+	var found []ToolInfo
+	if lv, ok := v.(*val.LinesVal); ok {
+		for _, line := range lv.Lines {
+			name, path, ok := strings.Cut(line, "\t")
+			if ok && name != "" && path != "" {
+				found = append(found, ToolInfo{Name: name, Path: path})
+			}
+		}
+	}
+	return toolsTable(found), ex, nil
+}

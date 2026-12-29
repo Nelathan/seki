@@ -55,6 +55,7 @@ var targetMethods = map[string]val.Kind{
 	"ls":     val.KindTable,
 	"glob":   val.KindTable,
 	"grep":   val.KindTable,
+	"tools":  val.KindTable,
 }
 
 var jobMethods = map[string]val.Kind{
@@ -358,7 +359,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown Target method %q%s; valid methods: cd, ct, docker, exec, run, read, write, edit, ls, glob, grep", e.Field, hint),
+				Message: fmt.Sprintf("unknown Target method %q%s; valid methods: cd, ct, docker, exec, run, read, write, edit, ls, glob, grep, tools", e.Field, hint),
 			}
 		}
 		if objKind == val.KindRunningHandle {

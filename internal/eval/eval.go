@@ -1082,6 +1082,9 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		}
 		tbl, ex, err := ev.Runner.Grep(ctx, target, pat, searchPath, globPat, before, after)
 		return tbl, ex, val.EffectReadonly, nil, effs, err
+	case "tools":
+		tbl, ex, err := ev.Runner.Tools(ctx, target)
+		return tbl, ex, val.EffectReadonly, nil, effs, err
 	case "edit":
 		if len(pos) < 1 {
 			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.edit(path, old, new) requires path and edit hunks")

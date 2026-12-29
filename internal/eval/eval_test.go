@@ -817,3 +817,26 @@ l2.effects() | emit
 		t.Fatalf("expected @irreversible effect in receipt and l2.effects(): receipts=%v emits=%+v err=%+v", resIr.Receipts, resIr.Emits, resIr.Failure)
 	}
 }
+
+func TestTargetTools(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	beforeEff := len(ev.Store.ListEffects())
+	res := ev.EvalCell(ctx, `
+t = local.tools()
+t | emit
+`)
+	if res.Failure != nil {
+		t.Fatalf("local.tools() failed: %s", res.Failure.Format())
+	}
+	if len(ev.Store.ListEffects()) != beforeEff {
+		t.Fatalf("local.tools() must be @readonly and not log effects")
+	}
+	if !strings.Contains(res.Receipts[0], "Table(") || !strings.Contains(res.Receipts[0], "name, path") || !strings.Contains(res.Receipts[0], "@readonly") {
+		t.Fatalf("unexpected tools receipt: %s", res.Receipts[0])
+	}
+	if len(res.Emits) != 1 || !strings.Contains(res.Emits[0].Text, "git") {
+		t.Fatalf("expected git in local.tools() output, got: %+v", res.Emits)
+	}
+}
