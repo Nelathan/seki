@@ -74,13 +74,13 @@ var l3Methods = map[string]val.Kind{
 }
 
 var validPipeVerbs = map[string]bool{
-	"where":   true,
-	"map":     true,
-	"each":    true,
-	"select":  true,
-	"tail":    true,
-	"head":    true,
-	"slice":   true,
+	"where":    true,
+	"map":      true,
+	"each":     true,
+	"select":   true,
+	"tail":     true,
+	"head":     true,
+	"slice":    true,
 	"nl":       true,
 	"count":    true,
 	"count_by": true,
@@ -91,10 +91,10 @@ var validPipeVerbs = map[string]bool{
 	"csv":      true,
 	"tsv":      true,
 	"lines":    true,
-	"unique":  true,
-	"reverse": true,
-	"emit":    true,
-	"peek":    true,
+	"unique":   true,
+	"reverse":  true,
+	"emit":     true,
+	"peek":     true,
 }
 
 var targetMethodHints = map[string]string{
@@ -201,13 +201,6 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 							Message: fmt.Sprintf("cannot bind reserved name %q inside fn %s", b.Name, s.Name),
 						}
 					}
-					if endsWithEmit(b.Expr) {
-						return &Diagnostic{
-							Step:    step,
-							Span:    b.Span,
-							Message: "| emit projects to L1 and returns null; to bind while previewing, use `| peek`",
-						}
-					}
 					k, err := checkExpr(step, b.Expr, fnScope, recipes, false)
 					if err != nil {
 						return err
@@ -240,13 +233,6 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 					Step:    step,
 					Span:    s.Span,
 					Message: fmt.Sprintf("cannot bind reserved name %q; choose a different handle name", s.Name),
-				}
-			}
-			if endsWithEmit(s.Expr) {
-				return &Diagnostic{
-					Step:    step,
-					Span:    s.Span,
-					Message: "| emit projects to L1 and returns null; to bind while previewing, use `| peek`",
 				}
 			}
 			kind, err := checkExpr(step, s.Expr, scope, recipes, false)
@@ -817,7 +803,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 					}
 				}
 			}
-			curKind = val.KindNull
+			// Preserve curKind through | emit so `x = expr | emit` binds cleanly.
 		case "peek":
 			if len(st.Args) > 1 {
 				return "", &Diagnostic{
@@ -868,11 +854,6 @@ func checkDurationArg(step int, a lang.Arg) error {
 		}
 	}
 	return nil
-}
-
-func endsWithEmit(expr lang.Expr) bool {
-	p, ok := expr.(*lang.PipeExpr)
-	return ok && len(p.Stages) > 0 && p.Stages[len(p.Stages)-1].Verb == "emit"
 }
 
 func findMutatingMethod(expr lang.Expr) string {

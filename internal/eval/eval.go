@@ -242,11 +242,10 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 
 		if len(emitted) > 0 {
 			res.Emits = append(res.Emits, emitted...)
-			// Bare `... | emit` returns null and does not bind a throwaway L2 handle.
-			if bindName == "" {
-				if _, isNull := v.(*val.NullVal); isNull {
-					continue
-				}
+			// Bare `expr | emit` projects to L1 without binding a throwaway auto-handle;
+			// named `x = expr | emit` and `expr | peek` still bind in L2.
+			if bindName == "" && endsWithEmit(expr) {
+				continue
 			}
 		}
 
@@ -277,6 +276,11 @@ func emitTexts(emits []EmitOutput) []string {
 		out[i] = e.Text
 	}
 	return out
+}
+
+func endsWithEmit(expr lang.Expr) bool {
+	p, ok := expr.(*lang.PipeExpr)
+	return ok && len(p.Stages) > 0 && p.Stages[len(p.Stages)-1].Verb == "emit"
 }
 
 func isNonNilValue(v val.Value) bool {
@@ -1480,7 +1484,7 @@ func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.Pi
 			}
 			lbl := pipePrefixLabel(pipe, stIdx)
 			emits = append(emits, EmitOutput{Label: lbl, Text: string(proj)})
-			cur = &val.NullVal{}
+			// Pass cur, ex, efClass through unchanged so `x = expr | emit` binds cleanly.
 			continue
 		case "peek":
 			n := 5

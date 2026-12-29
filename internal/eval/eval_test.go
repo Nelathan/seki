@@ -275,10 +275,10 @@ x = local.exec("echo nope", effect="@readonly")
 		t.Fatalf("expected preflight rejection for @ro write, got: %+v", resDishonest.Failure)
 	}
 
-	// Assigning a pipeline ending in | emit must fail AT PREFLIGHT with | peek hint.
-	resEmitAssign := ev.EvalCell(ctx, `bad_bind = txt | emit`)
-	if resEmitAssign.Failure == nil || !strings.Contains(resEmitAssign.Failure.Error, "| peek") {
-		t.Fatalf("expected preflight rejection for assigning | emit, got: %+v", resEmitAssign.Failure)
+	// Named `x = expr | emit` emits AND binds cleanly in L2.
+	resEmitBind := ev.EvalCell(ctx, `bound_txt = txt | head 2 | emit`)
+	if resEmitBind.Failure != nil || len(resEmitBind.Emits) != 1 || resEmitBind.Emits[0].Text != "alpha\nbeta" || !strings.Contains(resEmitBind.Receipts[0], "bound_txt: Lines(2 lines,") {
+		t.Fatalf("expected named | emit to bind and emit, got: receipts=%v emits=%+v err=%+v", resEmitBind.Receipts, resEmitBind.Emits, resEmitBind.Failure)
 	}
 
 	// Pythonisms (None, local(), emit(...), handles()) return crisp single-fix hints.
@@ -763,9 +763,9 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `a0 = @ro local.exec("echo zero")`)  // turn 1
-	ev.EvalCell(ctx, `a = @ro local.exec("echo one")`)    // turn 2
-	ev.EvalCell(ctx, `b = @ro local.exec("echo two")`)    // turn 3
+	ev.EvalCell(ctx, `a0 = @ro local.exec("echo zero")`) // turn 1
+	ev.EvalCell(ctx, `a = @ro local.exec("echo one")`)   // turn 2
+	ev.EvalCell(ctx, `b = @ro local.exec("echo two")`)   // turn 3
 
 	// Turn 4: default compact("...") covers turns 1..3 -> s1.
 	c1 := ev.EvalCell(ctx, `s1 = compact("chapter 1 done"); s1 | emit`)
