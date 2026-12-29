@@ -18,8 +18,8 @@ that replaces `pi`'s default `bash`/`read`/`write`/`edit` toolset with a single
 
 ## What it wires
 
-- **`session_start`:** loads `seki guide` once and calls `pi.setActiveTools(["seki"])`.
-- **`before_agent_start`:** injects `seki guide` into `event.systemPromptOptions.sections.seki_guide` (stable across turns for prefix KV-caching).
+- **`session_start`:** loads `seki guide` + `seki tools --brief` once and calls `pi.setActiveTools(["seki"])`.
+- **`before_agent_start`:** injects `seki guide` (plus the 1-line local CLI tool list) into `event.systemPromptOptions.sections.seki_guide` (stable across turns for prefix KV-caching).
 - **Per-session `cwd` isolation:** forwards `ctx.cwd` via `seki eval --cwd` so multiple `pi` sessions in different directories share one persistent daemon cleanly.
 - **`@irreversible` approval gate:** prompts via `ctx.ui.confirm(...)` in TUI mode before running cells tagged `@irreversible` or calling `.kill(...)` (ignoring matches inside comments and string literals).
 - **`turn_end` chapter compaction (`bili`-style):** commits `seki`'s `compact("...")` and `compact("...", from="s2")` directives as `pi`-native `context_edit` boundary entries while persisting `seki_summary` markers for `--resume` and `--fork`.

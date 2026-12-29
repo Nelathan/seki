@@ -19,7 +19,7 @@ stability**, **immutable data handles**, and **roll-forward failure salvage**.
 - **Data Plane ≠ Attention Plane:** Commands bind immutable, typed handles
   (`Lines`, `Table`, `Record`, `Json`, `RunningHandle`, `Target`) in working
   memory (L2) and return a one-line metadata receipt to active context (L1).
-  Data enters L1 only through explicit, byte-capped `emit(...)` projections.
+  Data enters L1 only through explicit, byte-capped `| emit` or `| peek` projections.
 - **Roll-Forward, Never Fake Rollback:** L2 handles are immutable; external
   mutations are logged honestly (`@readonly`, `@compensable`, `@irreversible`)
   in an append-only `effect_log`. When step `k` fails, handles `1..k-1` (plus
@@ -39,24 +39,21 @@ One cell searches a 1,500-line log, greps across Go files, runs a failing test
 suite without aborting, and projects only the relevant rows into L1:
 
 ```text
-host   = local()
-logs   = host.read("logs/events.jsonl") | jsonl | where level != "INFO"
-hits   = host.grep("ExpiresAt", path="pkg", glob="*.go")
-test1  = host.exec("go test ./...", effect="@readonly", allow_fail=true)
+logs  = local.read("logs/events.jsonl") | jsonl | where level != "INFO" | peek 5
+hits  = local.grep("ExpiresAt", path="pkg", glob="*.go")
+test1 = @ro local.exec("go test ./...", allow_fail=true, timeout=60s)
 
-emit(logs)
-emit(hits)
-emit(test1)
+hits  | emit
+test1 | emit
 ```
 
-Only 1-line receipts and explicit `emit(...)` projections enter L1:
+Only 1-line receipts and explicit `| peek` / `| emit` projections enter L1:
 
 ```text
-host: Target(local @ /path/to/repo) | exit=0 | 0us | @readonly
-logs: Table(2 rows, 4 cols) | exit=0 | 1ms | @readonly
-hits: Table(3 rows, 3 cols) | exit=0 | 70us | @readonly
+logs: Table(2 rows: ts, level, service, msg) | exit=0 | 1ms | @readonly
+hits: Table(3 rows: path, line, text) | exit=0 | 70us | @readonly
 test1: Lines(7 lines, 273 B) | exit=1 | 140ms | @readonly
---- emit: logs ---
+--- emit: peek: local.read(...) | jsonl | where level != "INFO" ---
 ...
 ```
 
@@ -64,11 +61,11 @@ Surgical, atomic multi-hunk edits work across local or remote targets and
 return a compact diff handle:
 
 ```text
-diff = host.edit("pkg/cache/cache.go", [
+diff = local.edit("pkg/cache/cache.go", [
   { old: "time.Now().Add(-s.ttl)", new: "time.Now().Add(s.ttl)" },
   { old: "return len(s.entries)",  new: "return s.activeLen()" }
 ])
-emit(diff)
+diff | emit
 ```
 
 ## Quickstart
@@ -83,12 +80,13 @@ go build -o ~/.local/bin/seki ./cmd/seki
 seki guide
 
 # Evaluate cells against a persistent session (auto-starts the daemon)
-seki eval --session demo 'host = local(); files = host.glob("**/*.go"); emit(files | head 5)'
+seki eval --session demo 'files = local.glob("**/*.go"); files | head 5 | emit'
 
 # Reuse bound L2 handles across subsequent turns
-seki eval --session demo 'emit(files | sort size desc | head 3)'
+seki eval --session demo 'files | sort size desc | head 3 | emit'
 
-# Inspect sessions or stop the daemon
+# Inspect local CLI tools, sessions, or stop the daemon
+seki tools --brief
 seki sessions
 seki stop
 ```
@@ -106,7 +104,7 @@ and wires `@irreversible` confirmation prompts. See
 
 | Component | Path | Responsibility |
 |---|---|---|
-| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `eval`, `daemon`, `sessions`, `stop` |
+| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `tools`, `eval`, `daemon`, `sessions`, `stop` |
 | Daemon | [`internal/daemon/`](internal/daemon/daemon.go) | Persistent Unix-socket JSON-RPC server (`~/.seki/daemon.sock`) with per-request `cwd` |
 | Language & Preflight | [`internal/lang/`](internal/lang/parser.go), [`internal/preflight/`](internal/preflight/preflight.go) | Lexer (multiline/raw strings, negative indices), Pratt parser, static validator |
 | Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles & named recipes (`fn`), typed pipelines (`map`/`each`/`where`), roll-forward salvage, `effect_log`, disk spill & restart persistence, L3 archive |
@@ -117,7 +115,7 @@ and wires `@irreversible` confirmation prompts. See
 
 Runnable `v0.1` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles with inline schema peeks & `peek(...)`, Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `json`, `jsonl`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), and the `pi` extension.
+- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit`, Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context, `nl`, `slice`, `select`, `sort`, `count`, `count_by`, `json`, `jsonl`, `csv`, `tsv`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep`/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), and the `pi` extension.
 - **Open in [`docs/PLAN.md`](docs/PLAN.md):** Sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`), L3 indexing (`OptMem` vs. `bili`-style), and live SSH/CT/Docker integration tests.
 
 ### Head-to-Head Snapshot (`seki` vs. classic `pi` tools)

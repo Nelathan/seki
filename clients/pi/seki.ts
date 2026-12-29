@@ -89,10 +89,14 @@ function sessionIdFor(ctx: ExtensionContext): string {
 }
 
 async function fetchGuide(): Promise<string> {
-	const { stdout } = await execFileAsync(sekiBin(), ["guide"], {
-		maxBuffer: 1024 * 1024,
-	});
-	return stdout.trim();
+	const [{ stdout: guideOut }, toolsLine] = await Promise.all([
+		execFileAsync(sekiBin(), ["guide"], { maxBuffer: 1024 * 1024 }),
+		execFileAsync(sekiBin(), ["tools", "--brief"], { maxBuffer: 64 * 1024 })
+			.then((r) => r.stdout.trim())
+			.catch(() => ""),
+	]);
+	const guide = guideOut.trim();
+	return toolsLine ? `${guide}\n\n${toolsLine}` : guide;
 }
 
 async function evalCell(
@@ -159,10 +163,8 @@ function stripCommentsAndStrings(cell: string): string {
 }
 
 function hasIrreversibleIntent(cell: string): boolean {
-	if (/\beffect\s*=\s*["']@?irreversible["']/.test(cell)) {
-		return true;
-	}
-	return /\.kill\s*\(/.test(stripCommentsAndStrings(cell));
+	const cleaned = stripCommentsAndStrings(cell);
+	return /@irreversible\b/.test(cleaned) || /\.kill\s*\(/.test(cleaned);
 }
 
 function formatSummaryBanner(c: CompactionDirective): string {
@@ -357,12 +359,12 @@ export default function sekiExtension(pi: ExtensionAPI) {
 		name: "seki",
 		label: "seki",
 		description:
-			"Evaluate a typed, roll-forward seki REPL cell against the persistent L2/L3 session daemon. Returns 1-line L1 receipts and any explicit emit(...)/peek(...) projections.",
+			"Evaluate a typed, roll-forward seki REPL cell against the persistent L2/L3 session daemon. Returns 1-line L1 receipts and any explicit | emit or | peek projections.",
 		promptSnippet:
-			"Run commands, file reads/writes, globs, and typed pipelines in the persistent seki REPL (data stays in L2; use emit(...) or peek(...) to project into L1).",
+			"Run commands, file reads/writes, globs, and typed pipelines in the persistent seki REPL (data stays in L2; use | emit or | peek to project into L1).",
 		promptGuidelines: [
-			"Use `seki` for all shell, file, search, and remote operations.",
-			"Keep raw outputs in L2 handles; use `peek(...)` or slice with `| where`, `| grep`, `| head`, `| tail`, `| select` before `emit(...)`.",
+			"Use `seki` for all shell, file, search, and remote operations (`local` is pre-bound; prefix read-only execs with `@ro`).",
+			"Keep raw outputs in L2 handles; use `| peek` or slice with `| where`, `| grep`, `| head`, `| tail`, `| select`, `| count_by` before `| emit`.",
 			"On a FailureReceipt, inspect `salvaged_handles` and `effects_committed` and roll forward without re-running completed steps.",
 			"At chapter boundaries, call `compact(\"short summary\")` (or `compact(\"merged\", from=\"s2\")` to roll up prior summaries) while keeping raw turns searchable in L3.",
 		],
@@ -544,7 +546,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("seki-summaries", {
 		description: "List chapter summaries (s1, s2, ...) recorded in seki L3",
 		handler: async (_args, ctx) => {
-			const resp = await evalCell(sessionIdFor(ctx), "emit(l3.summaries())", ctx.cwd || process.cwd());
+			const resp = await evalCell(sessionIdFor(ctx), "l3.summaries() | emit", ctx.cwd || process.cwd());
 			ctx.ui.notify(formatResponse(resp), "info");
 		},
 	});
@@ -552,7 +554,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("seki-handles", {
 		description: "Show bound L2 handles and recipes in the current seki session",
 		handler: async (_args, ctx) => {
-			const resp = await evalCell(sessionIdFor(ctx), "emit(handles())", ctx.cwd || process.cwd());
+			const resp = await evalCell(sessionIdFor(ctx), "l2.handles() | emit", ctx.cwd || process.cwd());
 			ctx.ui.notify(formatResponse(resp), "info");
 		},
 	});
@@ -560,7 +562,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("seki-effects", {
 		description: "Show the append-only effect_log for the current seki session",
 		handler: async (_args, ctx) => {
-			const resp = await evalCell(sessionIdFor(ctx), "emit(effects())", ctx.cwd || process.cwd());
+			const resp = await evalCell(sessionIdFor(ctx), "l2.effects() | emit", ctx.cwd || process.cwd());
 			ctx.ui.notify(formatResponse(resp), "info");
 		},
 	});

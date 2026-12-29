@@ -30,7 +30,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 
 ### Core Types & Literals
 * **Handle types:** `Blob` (raw bytes) | `Lines` (indexed text) | `Table` (columnar records) | `Record` (key-value map) | `Json` | `Exit` (status, duration, effect class) | `RunningHandle` (live background job) | `Target` (execution capability)
-* **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `None`, `List [...]`, `Record { k: v }`.
+* **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `Duration` (`500ms`, `30s`, `2m`, `1h`), `null`, `List [...]`, `Record { k: v }`.
 * **Field, index & slice access (0-based half-open; negative indices supported):**
   `rec.field`, `rec["key"]`, `lines[0]`, `lines[-1]`, `lines[10:30]`, `lines[-20:]`, `tbl[0:5]`.
   `exec`/`run` `Lines` handles also expose separate `.stdout` and `.stderr` `Lines` views (and note `stderr=N` in their L1 receipt when `stderr` is non-empty).
@@ -47,6 +47,7 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
 * **Immutable pipelines (Nushell-style; both `| tail 20` and `| tail(20)` are accepted):**
   ```text
   h2 = h1 | where line contains "OOM" | tail 20
+  h2 | emit
   ```
   Supported verbs:
   * `where <pred>` or `where x => <expr>` (shorthand like `line contains "OOM" && line not contains "debug"` or inline lambda; ops: `&&`, `||`, `!`, `+`, `-`, `*`, `/`, `contains`, `not contains`, `matches`, `not matches`, `==`, `!=`, `<`, `<=`, `>`, `>=`)
@@ -54,7 +55,8 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
   * `each x => <expr>` (per-item actions/commands; propagates committed effects and roll-forward salvage on failure)
   * `grep <regex> [numbered=true] [context=N] [before=N] [after=N]`
   * `nl` (1-based line numbers), `head [N]`, `tail [N]`, `slice <start> [end]`
-  * `select col1, col2`, `sort [col] [desc]`, `count`, `json`, `jsonl`, `lines`, `unique`, `reverse`
+  * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `json`, `jsonl`, `csv`, `tsv`, `lines`, `unique`, `reverse`
+  * `peek [n]` (projects bounded preview to L1 and passes full value, exit metadata, and effect class through unchanged), `emit [max_bytes]` (projects full value up to `max_bytes` to L1 and passes through; bare `expr | emit` does not auto-bind an `hN` handle)
 * **Inline Lambdas & Named L2 Recipes (No Closures):**
   * Lambdas (`x => expr`) are inline-only inside `| map`, `| each`, and `| where`—never stored as L2 handle values.
   * Multi-step reusable logic is factored into immutable named L2 recipes:
@@ -64,25 +66,25 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
       f | count
     }
     ```
-    Recipes are stored by source/AST in the session store (closure-free, plain JSON persistence) and appear in `handles()`.
+    Recipes are stored by source/AST in the session store (closure-free, plain JSON persistence) and appear in `l2.handles()`.
 * **Failable chaining (Verse `?`):** Short-circuiting fallbacks replace `try/except` boilerplate:
   ```text
   cfg = app.read("/etc/app.toml") ? app.read("/etc/app.default.toml") ? fail("no config found")
   ```
-* **Explicit L1 Projection (`emit` & `peek`):** Data enters the attention window via `emit(expr, max_bytes=4096)` (hard cap `65536`) or `peek(expr, n=5)`. Oversized `emit` projections on bound handles are rejected at preflight (and on computed expressions at runtime) with a 1-line size/slice diagnostic. `peek(expr, n=5)` emits a bounded preview (head + tail for `Lines`, top rows for `Table`/`List`, sampled fields for `Record`) and returns the **full** underlying value unchanged, so `logs = peek(host.exec("..."), 5)` previews in L1 while keeping the full handle in L2.
-* **Inspection helpers:** `handles()` returns a `Table` of bound L2 handles; `effects()` returns the append-only `effect_log` `Table`; `preview(template, bind={...})` renders `@readonly` template strings.
+* **Explicit L1 Projection (`| emit` & `| peek`):** Data enters the attention window left-to-right via `| emit [max_bytes]` (default `4096`, hard cap `65536`) or `| peek [n]` (default `5`). Oversized `| emit` projections on bound handles are rejected at preflight (and on computed pipelines at runtime) with a 1-line size/slice diagnostic. `| peek [n]` emits a bounded preview (head + tail for `Lines`, top rows for `Table`/`List`, sampled fields for `Record`) and passes the **full** underlying value unchanged, so `logs = @ro local.exec("...") | peek 5` previews in L1 while keeping the full handle in L2.
+* **Layer namespaces:** `l2.handles()` returns a `Table` of bound L2 handles and recipes; `l2.effects()` returns the append-only `effect_log` `Table`; `l3.zoom(...)`, `l3.search(...)`, and `l3.summaries()` inspect L3 cold history.
 
 ---
 
 ## 4. Effect Classes & Roll-Forward Failure Contract
 
-Every callable declares exactly one honest effect class. There is no `@transactional` illusion for external systems.
+Every callable declares exactly one honest effect class. Effect annotations are first-class prefix syntax (`@ro` / `@readonly`, `@compensable`, `@irreversible`). There is no `@transactional` illusion for external systems.
 
 | Class | Meaning | Runtime Behavior |
 |---|---|---|
-| `@readonly` | Zero external state mutation (`read`, `ls`, `glob`, `grep`, `cd`, pipelines, `l3.*`, `dry_run=true`, `exec(..., effect="@readonly")`) | Freely retryable and never pollutes `effect_log`. |
+| `@readonly` (`@ro`) | Zero external state mutation (`read`, `ls`, `glob`, `grep`, `tools`, `cd`, pipelines, `l2.*`, `l3.*`, `dry_run=true`, `@ro t.exec(...)`) | Freely retryable and never pollutes `effect_log`. Static preflight forbids annotating mutating methods (`write`, `edit`, `kill`) with `@ro`. |
 | `@compensable` | Mutates world state; declares a best-effort inverse recipe (`undo`). Default for `exec`, `run`, `write`, `edit`. | Logged to the session's `effect_log` before execution. Never assumed atomic across external systems. |
-| `@irreversible` | Destructive or externally visible mutation (`job.kill()`, `exec(..., effect="@irreversible")`) | Prompts the host client approval gate (when interactive) and permanently logs in `effect_log`. |
+| `@irreversible` | Destructive or externally visible mutation (`job.kill()`, `@irreversible t.exec(...)`, `@irreversible t.write(...)`, `@irreversible t.edit(...)`) | Prompts the host client approval gate (when interactive) and permanently logs in `effect_log`. |
 
 ### Failure Salvage (Roll-Forward Semantics)
 When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT`):
@@ -104,44 +106,44 @@ When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT
 ## 5. Capability Handles & Background Execution
 
 ### Typed Targets
-Execution targets compose cleanly without nested shell escaping, carry an immutable working directory, and reuse multiplexed OpenSSH `ControlMaster` transports under the hood:
+`local` is a pre-bound immutable `Target` rooted at the caller's working directory. Execution targets compose cleanly without nested shell escaping, carry an immutable working directory, and reuse multiplexed OpenSSH `ControlMaster` transports under the hood:
 ```text
-host = local()                     # resolves relative to caller cwd (or local("/path"))
-sub  = host.cd("pkg/cache")        # immutable scoped Target
-pve  = ssh("pve")
-ct   = pve.ct(104)
-app  = ct.docker("app")
+sub = local.cd("pkg/cache")        # immutable scoped Target
+pve = ssh("pve")
+ct  = pve.ct(104)
+app = ct.docker("app")
 
-logs = app.exec("cat /var/log/app.log", effect="@readonly")
+logs = @ro app.exec("cat /var/log/app.log")
 ```
 
 ### Target Methods
-* `t.exec(cmd, timeout="30s", on_timeout="kill"|"detach", effect="@compensable"|"@readonly"|"@irreversible", allow_fail=false, undo="...")` → `Lines` (or `RunningHandle` on detach)
-* `t.run(cmd, timeout="60s", on_timeout="detach", effect=...)` → `RunningHandle` (detaches immediately if `timeout` is omitted)
+* `t.exec(cmd, timeout=30s, on_timeout="kill"|"detach", allow_fail=false, undo="...")` → `Lines` (or `RunningHandle` on detach; prefix with `@ro` or `@irreversible` to override the `@compensable` default)
+* `t.run(cmd, timeout=60s, on_timeout="detach")` → `RunningHandle` (detaches immediately if `timeout` is omitted)
 * `t.read(path)` → `Lines` (`@readonly`)
 * `t.write(path, content, dry_run=false)` → `Exit` (`@compensable`; `@readonly` if `dry_run=true`)
 * `t.edit(path, old, new, dry_run=false, all=false)` or atomic multi-hunk `t.edit(path, [{old: ..., new: ...}], dry_run=false)` → compact unified-diff `Lines` (`@compensable`; `@readonly` if `dry_run=true`). All hunks are validated for exact match uniqueness before any bytes are written.
 * `t.ls(path=".")` → `Table(name, type, size, mode)` (`@readonly`)
 * `t.glob(pattern)` → `Table(path, type, size)` (`@readonly`, supports `**`, skips `.git` unless explicitly targeted)
 * `t.grep(pattern, path=".", glob="", context=0, before=0, after=0)` → `Table(path, line, text)` (`@readonly`; 0 matches returns an empty table with `exit=0`)
+* `t.tools()` → `Table(name, path)` (`@readonly`; probes curated high-leverage CLI binaries installed on the target)
 * `t.cd(dir)` → immutable scoped `Target` (`@readonly`)
 
 ### Background & Timeout Control (`RunningHandle`)
 Timeout policy is declared at creation to avoid wasted follow-up tool calls:
 ```text
-job = app.run("cargo test --release", timeout="60s", on_timeout="detach")
+job = app.run("cargo test --release", timeout=60s, on_timeout="detach")
 ```
 * `on_timeout="kill"` — terminates the process group, salvages partial output handle + `Exit(timed_out)`.
 * `on_timeout="detach"` — leaves the process running in the daemon and returns a `RunningHandle` supporting:
   * `job.status()` → `Record(id, status, exit_code, duration, bytes)`
   * `job.inspect()` → `Record(id, target, cmd, status, exit_code, duration, bytes)`
   * `job.tail(50, stream="all"|"stdout"|"stderr")` → `Lines`
-  * `job.wait("30s")` → `Exit`
-  * `job.wait_for("regex", timeout="60s")` → `Record(matched, status, line, exit_code, duration, timed_out)`
+  * `job.wait(30s)` → `Exit`
+  * `job.wait_for("regex", timeout=60s)` → `Record(matched, status, line, exit_code, duration, timed_out)`
   * `job.kill()` → `Exit` (`@irreversible`)
 * **Concurrent stream combinators** (accept a `List` of `RunningHandle`s or variadic job arguments):
-  * `wait_all(jobs, timeout="60s")` → `Table(id, status, exit_code, duration, bytes, tail)`
-  * `wait_any(jobs, pattern="", timeout="60s")` → `Record(id, matched, status, line, exit_code, duration, timed_out)`
+  * `wait_all(jobs, timeout=60s)` → `Table(id, status, exit_code, duration, bytes, tail)`
+  * `wait_any(jobs, pattern="", timeout=60s)` → `Record(id, matched, status, line, exit_code, duration, timed_out)`
   * `merge(jobs, tail=50, stream="all"|"stdout"|"stderr")` → chronologically interleaved `Lines` (`[j1] ...`, `[j2:err] ...`)
 
 ---
@@ -159,7 +161,7 @@ job = app.run("cargo test --release", timeout="60s", on_timeout="detach")
 return_parent(
   narrative="Container app OOMed 3 times since 04:12 UTC; heap capped at 2G.",
   export={ oom_lines: h2, stats: h3 },
-  template=None,   # optional inline rendering when text saves parent a call
+  template=null,   # optional inline rendering when text saves parent a call
   bind={}          # zero-hallucination L2 value interpolation for template
 )
 ```

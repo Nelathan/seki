@@ -42,4 +42,4 @@ alone. Remove groups as they settle.
   argv today. Open questions:
   - Adding an integration test harness against live container/SSH targets.
   - Whether read-only `git` helpers (`status`, `diff`, `log`) earn first-class
-    builtins or stay concise via `host.exec("git ...", effect="@readonly")`.
+    builtins or stay concise via `@ro local.exec("git ...")`.
