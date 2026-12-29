@@ -10,76 +10,54 @@ alone. Nothing here is decided until explicitly closed.
 
 ---
 
-## Group A. Implementation language: Rust vs. Go
+## Closed decisions
 
-`seki` v0.1 needs a persistent local daemon, an immutable L2 handle store,
-multiplexed remote transports (SSH / Proxmox `pct` / Docker), background job
-supervision (`RunningHandle`), a tiny expression parser/preflight checker, and
-a single binary (`seki`, `seki guide`, `seki attach`).
-
-Environment note (2026-12-29): `go 1.27.5` (`linux/amd64`) is installed locally;
-`rustc`/`cargo` are not currently on `PATH`.
-
-### Axis: Rust vs. Go
-
-| Dimension | Go | Rust |
-|---|---|---|
-| **Daemon, IPC, process & PTY supervision** | Goroutines + channels + `context.Context` make timeouts, `SIGINT`, `on_timeout="detach"`, and `RunningHandle` supervision trivial and idiomatic. | `tokio` + `async` works well, but lifetime/cancellation ergonomics (`select!`, `Pin`, `Send + 'static`) add ceremony during rapid prototyping. |
-| **Remote transports (SSH, Docker, Unix sockets)** | Mature stdlib + `golang.org/x/crypto/ssh` (or shelling out to OpenSSH `ControlMaster`), native Docker HTTP-over-Unix-socket client, trivial JSON/NDJSON IPC. | `russh` / `openssh` crate work, smaller ecosystem, heavier compile times when iterating on transport edge cases. |
-| **Parser, preflight & type checker** | Hand-written Pratt/recursive-descent parser (~400–600 LOC) is straightforward; no algebraic sum types (interface + type switch instead). | `enum` + exhaustive `match` + `miette`/span diagnostics make AST, type-checking, effect-checking, and single-fix error messages noticeably cleaner and safer to refactor. |
-| **Agent-gated DX iteration speed** | Sub-second incremental builds (`go build`/`go test`) keep the 20-task DX loop fast when tweaking grammar, aliases, and diagnostics. | Slower incremental compiles (though fine for a small crate with minimal deps). |
-| **Distribution & binary footprint** | Single static binary, effortless cross-compilation (handy if a remote helper ever runs on a target host). | Single static binary, smaller RSS, zero GC pauses (irrelevant at `seki` daemon scale unless holding huge in-memory `Lines`/`Blob` handles). |
-| **Nushell embedding option** | Cannot embed `nu` crates in-process; would talk to `nu` over IPC/subprocess or write a small Go evaluator. | Could in principle reuse `nu-protocol`/`nu-engine` crates, though `nu`'s dependency tree is large and drags compile times up. |
-
-### Open items
-- **A1.** Pick the v0.1 implementation language (**Go** vs. **Rust**).
-- **A2.** Decide transport strategy for SSH in v0.1: wrap system `ssh` with
-  `ControlMaster`/`ControlPersist` (inherits `~/.ssh/config`, ProxyJump,
-  agents, Tailscale SSH for free) vs. native SSH library.
+- **Group A — Language: Go (2026-12-29).** Chosen for fast incremental compiles
+  during the agent-gated DX loop and native goroutines/`context.Context` for
+  daemon supervision, timeouts, `SIGINT`, and `RunningHandle`. A later port to
+  Rust (or Blood) remains an option once the semantics settle.
+- **Group B — Architecture split: Standalone `seki` daemon + CLI/JSON-RPC,
+  with `pi` as Client #1 (2026-12-29).** `seki` owns L2, L3, preflight,
+  capabilities, `effect_log`, and roll-forward salvage with zero host
+  assumptions. `pi` plugs in as a thin extension (`clients/pi/`) using
+  `setActiveTools(["seki"])` so we get a daily-driver TUI without compromising
+  the standalone substrate. `Prime Agent` remains a reference for memory
+  economics and evals.
 
 ---
 
-## Group B. Harness & integration: `pi` vs. `Prime Agent` (reference vs. base)
+## Group C. v0.1 Core Runtime Surface (active)
 
-`seki` is an execution and memory substrate (`SPEC.md` §1–§2), not an LLM API
-client or TUI. Deciding how `pi` and `Prime Agent` relate to `seki` splits into
-two separate choices: **what to use as a runtime base** vs. **what to use as an
-architectural reference**.
-
-### Axis: `pi` vs. `Prime Agent`
-
-| Dimension | `pi` (minimalist coding harness) | `Prime Agent` / RLM (`prime-rl` / `nano-rlm`) |
-|---|---|---|
-| **What it is** | Minimal interactive agent harness (TypeScript): tiny tool surface, clean extension API, explicit user/model compaction, human-in-the-loop TUI. | Recursive Language Model runtime & eval loop (Python): L1/L2/L3 split, turn-collapsing REPL cells, sub-agent delegation, benchmark/cost harness. |
-| **If used as a *base*** | Write a thin `pi` extension exposing one `seki` tool (replacing `bash`) + `seki guide`. You get a daily-driver interactive harness immediately while keeping `seki` itself a standalone daemon/CLI. | Build `seki` inside or as a backend of the RLM loop. Gives automated evals and sub-agent orchestration out of the box, but pulls in Python/IPython assumptions and heavier loop machinery (`RATIONALE.md` §2). |
-| **If used as a *reference*** | Copy its minimalism discipline: single-tool surface, trailing-edge range compaction UX, zero bloated JSON schemas. | Copy its memory economics and sub-agent contract: L1/L2/L3 split, pass-by-reference handles, turn-collapsing, and cost/pass-rate measurement methodology. |
-| **Boundary risk** | `fork` (warm KV-cache prefix sharing) and `compact(from, to, summary)` touch the host's L1 message stream — a pure tool plugin may need host-level hooks in `pi` for L1 compaction and `fork`. | Tight coupling to one Python harness makes `seki` harder to plug into other hosts (`pi`, Claude Code, MCP clients, standalone CLI). |
-
-### Candidate topologies
-1. **Standalone `seki` daemon + CLI/JSON-RPC, wired into `pi` as first host; `Prime Agent` as reference** — matches `RATIONALE.md` §6 ("Wire It as a Single Tool into `pi`"). Cleanest boundary; `fork`/`compact` either use `pi` extension hooks or wait for v0.2.
-2. **Fork/extend `pi` directly for L1 (`compact`, `fork`, `creature`, `recall`), calling `seki` daemon for L2/L3 + execution** — full spec coverage end-to-end, at the cost of maintaining a `pi` fork or deeper extension.
-3. **Use `Prime Agent` as the initial driver/eval base** — fastest path to automated 20-task benchmark runs and token-cost curves, at the cost of living in Python harness plumbing before getting a daily-driver interactive tool.
-
-### Open items
-- **B1.** Pick the primary v0.1 host/base (**`pi` extension/host** vs.
-  **`Prime Agent` base** vs. **standalone daemon first, host later**).
-- **B2.** Decide where L1-touching primitives (`compact`, `fork`, `creature`,
-  `recall`) live in v0.1: strictly in the host harness (leaving `seki` daemon
-  focused on L2, L3, preflight, and execution), or orchestrated by `seki`
-  talking to LLM APIs directly.
+- **C1. Expression runtime:** Build a small, purpose-built Go lexer, Pratt
+  parser, static preflight checker, and immutable typed pipeline evaluator
+  (`Lines`, `Table`, `Record`, `Json`, `Blob`, `Exit`, `RunningHandle`,
+  `Target`; `|`, `?`, `emit`, capability calls) rather than wrapping `nu`.
+- **C2. SSH transport:** Wrap system `ssh` with `ControlMaster`/`ControlPersist`
+  multiplexing so `~/.ssh/config`, `ProxyJump`, agents, and Tailscale SSH work
+  out of the box, composing cleanly with `.ct(id)` (`pct exec`) and
+  `.docker(name)` (`docker exec`) via argv (zero nested shell quoting).
+- **C3. `seki guide`:** Ship the ~1,500-token self-describing spec as a first-
+  class CLI command and test it directly in an LLM DX loop (Gemini Helium).
 
 ---
 
-## Group C. v0.1 Core Runtime Surface (blocked on A & B)
+## Group D. L3 Cold History Structure (open)
 
-Once Group A and Group B are chosen, settle the minimum runnable v0.1 slice:
+- **D1. `OptMem` binary summary tree vs. `bili`-style chaptered archive:**
+  `OptMem` is not decided. L3 starts as an immutable append-only event log with
+  `l3.zoom(range)` and `l3.search(pattern)`; whether compaction indexes L3 as a
+  binary summary tree (`OptMem`) or a simpler chaptered/flat archive (`bili`-like)
+  will be decided after real multi-chapter sessions show what agents actually
+  query.
 
-- **C1. Expression runtime:** Custom ~500-LOC evaluator (exact match to
-  `SPEC.md` grammar, `?` fallback, effect tags, single-fix diagnostics) vs.
-  wrapping Nushell (`nu`).
-- **C2. L2 handle store:** On-disk layout, TTL/eviction policy, and typed
-  representations (`Blob`, `Lines`, `Table`, `Record`, `Json`, `Exit`,
-  `RunningHandle`, `Target`).
-- **C3. `seki guide` draft:** Write the ~1,500-token self-describing spec
-  early so it serves as the contract for the preflight checker and the 20-task
-  agent-gated DX loop.
+---
+
+## Group E. `pi` Client & Sub-Agent Bridge (next, after Group C)
+
+- **E1. `clients/pi/` extension:** Thin TypeScript extension hiding built-in
+  tools (`setActiveTools(["seki"])`), forwarding cells to the `seki` daemon,
+  and wiring `@irreversible` approval gates to `ctx.ui.confirm()`.
+- **E2. L1-touching primitives (`compact`, `fork`, `creature`, `recall`):**
+  Validate how cleanly `pi`'s `createAgentSession` + `SessionManager.forkFrom()`
+  and compaction hooks support warm-prefix `fork` and chapter-end range
+  compaction without needing a `pi` fork.

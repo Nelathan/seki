@@ -21,7 +21,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 |---|---|---|
 | **L1 — Attention** | Active prompt / message stream | Append-only until explicit `compact(...)`. Optimized for prefix KV-cache hit rate. |
 | **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) | Append-only bindings per session/agent. Survives L1 compaction and `recall` (TTL-backed on disk/daemon). |
-| **L3 — Cold History** | Append-only event log + `OptMem`-style binary summary tree | Immutable archive. Queried lazily via `l3.zoom(range)` or `l3.search(pattern)` without mutating L1. |
+| **L3 — Cold History** | Append-only event log + indexed chapter summaries | Immutable archive. Queried lazily via `l3.zoom(range)` or `l3.search(pattern)` without mutating L1. |
 | **Execution Plane** | Persistent local/remote daemon (Rex-style) | Owns multiplexed transports, background jobs, PTYs, and structured exit/status metadata. Survives disconnects and `SIGINT`. |
 
 ---
@@ -129,7 +129,7 @@ Not injected into default workflows (strict parent-child trees remain the norm),
 
 ## 7. Compaction, Preflight, Interrupts & Self-Description
 
-* **Chapter-End Compaction:** `compact(from_turn, to_turn, summary)` replaces a completed range in L1 with `summary`, archives the raw turns into the L3 binary tree, and leaves L2 untouched. Best invoked at the trailing edge of a finished subtask so downstream KV-cache prefixes are never invalidated.
+* **Chapter-End Compaction:** `compact(from_turn, to_turn, summary)` replaces a completed range in L1 with `summary`, archives the raw turns into L3 cold history, and leaves L2 untouched. Best invoked at the trailing edge of a finished subtask so downstream KV-cache prefixes are never invalidated.
 * **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, effect permissions, projection caps) before executing any mutating effect. Diagnostics are one line, structured, and single-fix.
 * **Interrupts (`SIGINT` / `Esc`):** Cancels the active statement, preserves handles from completed prior lines (roll-forward), keeps daemon jobs and L2 intact.
 * **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~1,500-token `guide` output—zero 25-tool JSON schema overhead.

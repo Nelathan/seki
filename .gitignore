@@ -15,6 +15,12 @@ target/
 build/
 dist/
 *.log
+seki
+
+# Local secrets & runtime state
+.env
+.env.*
+.seki/
 
 # OS & editors
 .DS_Store
