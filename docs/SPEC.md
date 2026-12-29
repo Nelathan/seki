@@ -39,8 +39,9 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 Every handle-producing expression returns a single receipt line to L1 unless explicitly projected:
 ```text
 h1: Lines(4,820 lines, 312 KB) | exit=0 | 140ms | @readonly
+files: Table(25 rows: path, type, size) | exit=0 | 93us | @readonly
 ```
-Rebinding an existing handle name fails static preflight; handles are strictly immutable.
+Receipts include inline schema hints for `Table` columns, `Record` keys, and short `String` values (`<= 120 B`). Rebinding an existing handle name fails static preflight; handles are strictly immutable.
 
 ### Expressions & Failable Chaining
 * **Immutable pipelines (Nushell-style; both `| tail 20` and `| tail(20)` are accepted):**
@@ -68,7 +69,7 @@ Rebinding an existing handle name fails static preflight; handles are strictly i
   ```text
   cfg = app.read("/etc/app.toml") ? app.read("/etc/app.default.toml") ? fail("no config found")
   ```
-* **Explicit L1 Projection:** Data enters the attention window only via `emit(expr, max_bytes=4096)` (hard cap `65536`). Oversized projections on bound handles are rejected at preflight (and on computed expressions at runtime) with a 1-line size/slice diagnostic.
+* **Explicit L1 Projection (`emit` & `peek`):** Data enters the attention window via `emit(expr, max_bytes=4096)` (hard cap `65536`) or `peek(expr, n=5)`. Oversized `emit` projections on bound handles are rejected at preflight (and on computed expressions at runtime) with a 1-line size/slice diagnostic. `peek(expr, n=5)` emits a bounded preview (head + tail for `Lines`, top rows for `Table`/`List`, sampled fields for `Record`) and returns the **full** underlying value unchanged, so `logs = peek(host.exec("..."), 5)` previews in L1 while keeping the full handle in L2.
 * **Inspection helpers:** `handles()` returns a `Table` of bound L2 handles; `effects()` returns the append-only `effect_log` `Table`; `preview(template, bind={...})` renders `@readonly` template strings.
 
 ---
@@ -138,6 +139,10 @@ job = app.run("cargo test --release", timeout="60s", on_timeout="detach")
   * `job.wait("30s")` → `Exit`
   * `job.wait_for("regex", timeout="60s")` → `Record(matched, status, line, exit_code, duration, timed_out)`
   * `job.kill()` → `Exit` (`@irreversible`)
+* **Concurrent stream combinators** (accept a `List` of `RunningHandle`s or variadic job arguments):
+  * `wait_all(jobs, timeout="60s")` → `Table(id, status, exit_code, duration, bytes, tail)`
+  * `wait_any(jobs, pattern="", timeout="60s")` → `Record(id, matched, status, line, exit_code, duration, timed_out)`
+  * `merge(jobs, tail=50, stream="all"|"stdout"|"stderr")` → chronologically interleaved `Lines` (`[j1] ...`, `[j2:err] ...`)
 
 ---
 
@@ -172,7 +177,7 @@ Not injected into default workflows (strict parent-child trees remain the norm),
 
 ## 7. Compaction, Preflight, Interrupts & Self-Description
 
-* **Chapter-End Compaction:** `compact(from_turn, to_turn, summary)` records a chapter summary in L3 while leaving L2 and raw L3 turns untouched. Host clients pair this with trailing-edge L1 range compaction so downstream KV-cache prefixes are never invalidated.
+* **Chapter-End Compaction (`s1`, `s2`, …):** `compact("summary")` records a numbered chapter summary (`s1`, `s2`, …) covering turns strictly *after* the latest summary up to before the current turn (leaving earlier summaries byte-identical for KV-cache prefix hits), while keeping L2 and raw L3 turns untouched (`l3.search`, `l3.zoom`, `l3.summaries()`). Passing `from="s2"` starts at summary `s2` to roll up `s2..sN` + subsequent turns into a single new summary; `from=N, to=M` selects an explicit turn range. Host clients like `pi` commit these boundaries via native `context_edit` drafts at `turn_end`.
 * **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, immutability, method/verb names with `did you mean` hints, kwarg validation, and static `emit` caps) before executing any statement. Diagnostics are one line, structured, and single-fix.
 * **Interrupts (`SIGINT` / `Esc`):** Cancels the active statement, preserves handles from completed prior lines (roll-forward), and keeps daemon jobs and L2 intact.
 * **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~1,300-token `seki guide` output—zero 25-tool JSON schema overhead.

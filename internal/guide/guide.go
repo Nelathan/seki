@@ -53,13 +53,16 @@ Target methods:
   t.grep(pattern, path=".", glob="", context=0, before=0, after=0)
       -> Table(path, line, text) (@readonly; 0 matches returns empty Table with exit=0)
 
-RunningHandle methods (live jobs survive across turns):
+RunningHandle methods & concurrent combinators (live jobs survive across turns):
   job.status()                       -> Record(id, status, exit_code, duration, bytes)
   job.inspect()                      -> Record(id, target, cmd, status, exit_code, duration, bytes)
   job.tail(50, stream="all"|"stdout"|"stderr") -> Lines
   job.wait("30s")                    -> Exit
   job.wait_for("regex", timeout="60s") -> Record(matched, status, line, exit_code, duration, timed_out)
   job.kill()                         -> Exit (@irreversible)
+  wait_all(jobs, timeout="60s")      -> Table(id, status, exit_code, duration, bytes, tail)
+  wait_any(jobs, pattern="", timeout="60s") -> Record(id, matched, status, line, exit_code, duration, timed_out)
+  merge(jobs, tail=50, stream="all"|"stdout"|"stderr") -> Lines ([j1] ... / [j2:err] ...)
 
 ## 4. Immutable Pipelines (|) & Failable Chaining (?)
 Pipelines never mutate the source handle:
@@ -88,9 +91,11 @@ Helpers & Fallback:
   preview(template, bind={k: v})     -> String (@readonly template interpolation)
   cfg = host.read("/etc/app.toml") ? host.read("/etc/app.default.toml") ? fail("no config")
 
-## 5. Explicit L1 Projection: emit(...)
+## 5. Explicit L1 Projection: emit(...) & peek(...)
   emit(expr, max_bytes=4096)         # hard cap: 65536
-If projection exceeds max_bytes, seki rejects it with a 1-line size diagnostic;
+  peek(expr, n=5)                    # projects head+tail/top-row preview AND returns the full value
+                                     # e.g. logs = peek(host.exec("..."), 5) keeps full logs in L2
+If emit exceeds max_bytes, seki rejects it with a 1-line size diagnostic;
 slice with | head N, | tail N, | grep "...", or | select ... first.
 
 ## 6. Preflight, Effect Classes & Roll-Forward Salvage
@@ -100,8 +105,11 @@ slice with | head N, | tail N, | grep "...", or | select ... first.
   returns a FailureReceipt listing salvaged_handles and effects_committed.
   Inspect salvaged handles and roll forward—never re-fetch completed work.
 
-## 7. Cold History (L3) & Compaction
+## 7. Cold History (L3) & Chapter Compaction
   hist = l3.zoom(1, 5)               -> Table(turn, source, receipts, error)
   hits = l3.search("OOM")            -> Table(turn, source, receipts, error)
-  compact(1, 3, "short chapter summary")
+  sums = l3.summaries()              -> Table(id, from_summary, from_turn, to_turn, summary)
+  compact("short chapter summary")                  # defaults: after last summary .. before current turn -> s1, s2, ...
+  compact("merged summary", from="s2")              # roll up s2..sN + subsequent turns into new summary
+  compact("summary", from=3, to=7)                  # explicit turn range
 `

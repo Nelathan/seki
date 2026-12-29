@@ -22,4 +22,5 @@ that replaces `pi`'s default `bash`/`read`/`write`/`edit` toolset with a single
 - **`before_agent_start`:** injects `seki guide` into `event.systemPromptOptions.sections.seki_guide` (stable across turns for prefix KV-caching).
 - **Per-session `cwd` isolation:** forwards `ctx.cwd` via `seki eval --cwd` so multiple `pi` sessions in different directories share one persistent daemon cleanly.
 - **`@irreversible` approval gate:** prompts via `ctx.ui.confirm(...)` in TUI mode before running cells tagged `@irreversible` or calling `.kill(...)` (ignoring matches inside comments and string literals).
-- **Commands:** `/seki-handles`, `/seki-effects`, and `/seki-toggle` (switch between pure `seki` mode and hybrid mode with classic `pi` tools).
+- **`turn_end` chapter compaction (`bili`-style):** commits `seki`'s `compact("...")` and `compact("...", from="s2")` directives as `pi`-native `context_edit` boundary entries while persisting `seki_summary` markers for `--resume` and `--fork`.
+- **Commands:** `/seki-compact [all | sN] [-- summary]`, `/seki-summaries`, `/seki-handles`, `/seki-effects`, and `/seki-toggle` (switch between pure `seki` mode and hybrid mode with classic `pi` tools).

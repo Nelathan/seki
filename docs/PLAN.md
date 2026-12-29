@@ -21,20 +21,17 @@ alone. Remove groups as they settle.
 
 ---
 
-## Group E. L1-Touching Primitives & Sub-Agent Bridge
+## Group E. Sub-Agent Host Bridge
 
-- **E1. `bili`-style range compaction (`compact`) & sub-agent host bridge (`fork`, `creature`, `recall`, `return_parent`):**
+- **E1. Wiring `fork`, `creature`, `recall`, and `return_parent`:**
   The standalone `seki` daemon owns L2/L3 state, while L1 message history and
   LLM model invocation live in the host client (e.g. `pi`). Open questions:
-  - **Range compaction in `pi`:** `pi`'s native `CompactionEntry` is prefix-only
-    (`firstKeptEntryId` collapses everything before a boundary). Supporting
-    `bili`-style range compaction `[from_turn, to_turn]` without forking `pi`
-    has two viable hook paths—transient projection via `pi.on("context")` +
-    custom session entries vs. persistent `agent_before_settle` `context_edit`
-    entries—with distinct KV-cache and TUI/transcript tradeoffs.
-  - **Host-callback protocol for sub-agents:** What minimal callback contract
-    lets the daemon expose `fork` / `creature` / `recall` / `return_parent`
-    without leaking `pi`-specific assumptions into `seki`.
+  - How cleanly `pi`'s `createAgentSession` and `SessionManager.forkFrom()`
+    support warm-prefix `fork` alongside clean-slate `creature` and L2-warm
+    `recall` without requiring a `pi` fork.
+  - What minimal host-callback protocol lets the daemon expose `fork` /
+    `creature` / `recall` / `return_parent` without leaking `pi`-specific
+    assumptions into `seki`.
 
 ---
 
