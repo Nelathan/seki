@@ -42,6 +42,7 @@ Target methods:
   t.read(path)                       -> Lines   (@readonly)
   t.write(path, content, dry_run=false) -> Exit (@compensable; @readonly if dry_run=true)
   t.ls(path=".")                     -> Table(name, type, size, mode) (@readonly)
+  t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports **)
 
 RunningHandle methods (live jobs survive across turns):
   job.status()                       -> Record(id, status, exit_code, duration, bytes)

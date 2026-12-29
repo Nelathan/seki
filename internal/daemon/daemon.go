@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Nelathan/seki/internal/eval"
@@ -32,7 +33,7 @@ type Response struct {
 	Error    string            `json:"error,omitempty"`
 	Turn     int               `json:"turn,omitempty"`
 	Receipts []string          `json:"receipts,omitempty"`
-	Emits    []string          `json:"emits,omitempty"`
+	Emits    []eval.EmitOutput `json:"emits,omitempty"`
 	Failure  *FailurePayload   `json:"failure,omitempty"`
 	Sessions []SessionInfo     `json:"sessions,omitempty"`
 }
@@ -286,6 +287,7 @@ func EnsureRunning(sockPath string) error {
 		return err
 	}
 	cmd := osExec.Command(exe, "daemon", "--sock", sockPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil

@@ -41,6 +41,7 @@ var targetMethods = map[string]val.Kind{
 	"read":   val.KindLines,
 	"write":  val.KindExit,
 	"ls":     val.KindTable,
+	"glob":   val.KindTable,
 }
 
 var jobMethods = map[string]val.Kind{
@@ -72,8 +73,8 @@ var validPipeVerbs = map[string]bool{
 
 // Check runs sub-second static validation over a parsed cell against the
 // current immutable L2 handle table before any statement executes.
-func Check(cell *lang.Cell, existingHandles map[string]val.Kind) error {
-	scope := make(map[string]val.Kind, len(existingHandles)+len(cell.Stmts))
+func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta) error {
+	scope := make(map[string]val.HandleMeta, len(existingHandles)+len(cell.Stmts))
 	for k, v := range existingHandles {
 		scope[k] = v
 	}
@@ -100,7 +101,7 @@ func Check(cell *lang.Cell, existingHandles map[string]val.Kind) error {
 			if err != nil {
 				return err
 			}
-			scope[s.Name] = kind
+			scope[s.Name] = val.HandleMeta{Kind: kind}
 		case *lang.ExprStmt:
 			if _, err := checkExpr(step, s.Expr, scope, false); err != nil {
 				return err
@@ -110,7 +111,7 @@ func Check(cell *lang.Cell, existingHandles map[string]val.Kind) error {
 	return nil
 }
 
-func checkExpr(step int, expr lang.Expr, scope map[string]val.Kind, inWherePredicate bool) (val.Kind, error) {
+func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWherePredicate bool) (val.Kind, error) {
 	switch e := expr.(type) {
 	case *lang.StringLit:
 		return val.KindString, nil
@@ -140,8 +141,8 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.Kind, inWherePredi
 		if e.Name == "l3" {
 			return "", nil // namespace
 		}
-		if k, ok := scope[e.Name]; ok {
-			return k, nil
+		if m, ok := scope[e.Name]; ok {
+			return m.Kind, nil
 		}
 		if k, ok := builtinFuncs[e.Name]; ok {
 			return k, nil
@@ -177,7 +178,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.Kind, inWherePredi
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown Target method %q; valid methods: ct, docker, exec, run, read, write, ls", e.Field),
+				Message: fmt.Sprintf("unknown Target method %q; valid methods: ct, docker, exec, run, read, write, ls, glob", e.Field),
 			}
 		}
 		if objKind == val.KindRunningHandle {
@@ -229,7 +230,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.Kind, inWherePredi
 	}
 }
 
-func checkCall(step int, call *lang.CallExpr, scope map[string]val.Kind) (val.Kind, error) {
+func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (val.Kind, error) {
 	// Validate arguments first.
 	for _, a := range call.Args {
 		if _, err := checkExpr(step, a.Value, scope, false); err != nil {
@@ -262,6 +263,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.Kind) (val.Ki
 					Message: "emit() requires an expression: emit(expr, max_bytes=4096)",
 				}
 			}
+			maxBytes := DefaultEmitMaxBytes
 			for _, a := range call.Args {
 				if a.Name == "max_bytes" {
 					if lit, ok := a.Value.(*lang.IntLit); ok {
@@ -272,6 +274,20 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.Kind) (val.Ki
 								Message: fmt.Sprintf("emit max_bytes=%d out of range (1..%d); slice with `| tail N` or `| head N`", lit.Value, HardEmitMaxBytes),
 							}
 						}
+						maxBytes = int(lit.Value)
+					}
+				}
+			}
+			// Static cap check when emitting an already-bound L2 handle directly.
+			if id, ok := call.Args[0].Value.(*lang.IdentExpr); ok {
+				if meta, exists := scope[id.Name]; exists && meta.ByteSize > maxBytes {
+					return "", &Diagnostic{
+						Step: step,
+						Span: call.Span,
+						Message: fmt.Sprintf(
+							"emit(%s) is %s (exceeds max_bytes=%s); slice with `%s | tail 20` or `%s | head 20`",
+							id.Name, val.FormatBytes(meta.ByteSize), val.FormatBytes(maxBytes), id.Name, id.Name,
+						),
 					}
 				}
 			}
@@ -302,7 +318,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.Kind) (val.Ki
 	}
 }
 
-func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.Kind) (val.Kind, error) {
+func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (val.Kind, error) {
 	curKind, err := checkExpr(step, pipe.Input, scope, false)
 	if err != nil {
 		return "", err

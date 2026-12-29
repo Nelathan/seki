@@ -39,6 +39,12 @@ const (
 	EffectIrreversible EffectClass = "@irreversible"
 )
 
+// HandleMeta is the lightweight static summary of an L2 handle used by preflight.
+type HandleMeta struct {
+	Kind     Kind
+	ByteSize int
+}
+
 // Value is the sealed interface for all immutable seki values.
 type Value interface {
 	Kind() Kind

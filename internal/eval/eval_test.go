@@ -42,8 +42,8 @@ emit(ooms)
 	if !strings.Contains(res.Receipts[3], "n: Int(2)") {
 		t.Fatalf("unexpected count receipt: %s", res.Receipts[3])
 	}
-	if len(res.Emits) != 1 || res.Emits[0] != "err OOM 2\nerr OOM 3" {
-		t.Fatalf("unexpected emit: %q", res.Emits)
+	if len(res.Emits) != 1 || res.Emits[0].Text != "err OOM 2\nerr OOM 3" || res.Emits[0].Label != "ooms" {
+		t.Fatalf("unexpected emit: %+v", res.Emits)
 	}
 
 	// Rebinding an immutable handle must fail preflight before execution.
@@ -52,10 +52,18 @@ emit(ooms)
 		t.Fatalf("expected immutability preflight error, got: %+v", res2.Failure)
 	}
 
-	// Oversized emit must be rejected with a 1-line slice diagnostic.
-	res3 := ev.EvalCell(ctx, `emit(logs, max_bytes=10)`)
-	if res3.Failure == nil || !strings.Contains(res3.Failure.Error, "exceeds max_bytes") {
-		t.Fatalf("expected emit cap error, got: %+v", res3.Failure)
+	// Oversized emit on an already-bound handle must fail AT PREFLIGHT before
+	// running any earlier mutating statement in the same cell.
+	noWritePath := filepath.Join(t.TempDir(), "should-not-exist.txt")
+	res3 := ev.EvalCell(ctx, `
+w = host.write("`+noWritePath+`", "must not run")
+emit(logs, max_bytes=10)
+`)
+	if res3.Failure == nil || !strings.Contains(res3.Failure.Error, "preflight") || !strings.Contains(res3.Failure.Error, "exceeds max_bytes") {
+		t.Fatalf("expected preflight emit cap error, got: %+v", res3.Failure)
+	}
+	if _, err := os.Stat(noWritePath); err == nil {
+		t.Fatalf("mutating write executed despite preflight emit cap failure")
 	}
 }
 
@@ -76,8 +84,8 @@ emit(cfg)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
 	}
-	if len(res.Emits) != 1 || strings.TrimSpace(res.Emits[0]) != "port = 8080" {
-		t.Fatalf("expected fallback content, got: %q", res.Emits)
+	if len(res.Emits) != 1 || strings.TrimSpace(res.Emits[0].Text) != "port = 8080" {
+		t.Fatalf("expected fallback content, got: %+v", res.Emits)
 	}
 }
 
@@ -114,8 +122,8 @@ emit(check)
 	if res2.Failure != nil {
 		t.Fatalf("roll-forward cell failed: %s", res2.Failure.Format())
 	}
-	if len(res2.Emits) != 1 || res2.Emits[0] != "hello seki" {
-		t.Fatalf("unexpected roll-forward emit: %q", res2.Emits)
+	if len(res2.Emits) != 1 || res2.Emits[0].Text != "hello seki" {
+		t.Fatalf("unexpected roll-forward emit: %+v", res2.Emits)
 	}
 }
 
@@ -132,8 +140,8 @@ emit(st)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
 	}
-	if len(res.Emits) != 1 || !strings.Contains(res.Emits[0], "status: running") {
-		t.Fatalf("expected running job status, got: %q", res.Emits)
+	if len(res.Emits) != 1 || !strings.Contains(res.Emits[0].Text, "status: running") {
+		t.Fatalf("expected running job status, got: %+v", res.Emits)
 	}
 
 	res2 := ev.EvalCell(ctx, `
@@ -144,8 +152,8 @@ emit(st2)
 	if res2.Failure != nil {
 		t.Fatalf("kill cell failed: %s", res2.Failure.Format())
 	}
-	if len(res2.Emits) != 1 || !strings.Contains(res2.Emits[0], "status: killed") {
-		t.Fatalf("expected killed job status, got: %q", res2.Emits)
+	if len(res2.Emits) != 1 || !strings.Contains(res2.Emits[0].Text, "status: killed") {
+		t.Fatalf("expected killed job status, got: %+v", res2.Emits)
 	}
 }
 
@@ -163,7 +171,33 @@ emit(hits | count)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
 	}
-	if len(res.Emits) != 1 || res.Emits[0] != "1" {
-		t.Fatalf("expected 1 L3 search hit, got: %q", res.Emits)
+	if len(res.Emits) != 1 || res.Emits[0].Text != "1" {
+		t.Fatalf("expected 1 L3 search hit, got: %+v", res.Emits)
+	}
+}
+
+func TestTargetGlob(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "root.go"), []byte("package a\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(sub, "deep.go"), []byte("package b\n// extra\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(sub, "ignore.txt"), []byte("nope\n"), 0o644)
+
+	res := ev.EvalCell(ctx, `
+host = local()
+files = host.glob("`+filepath.ToSlash(dir)+`/**/*.go")
+top = files | sort size desc | select path, size | head 2
+emit(top)
+`)
+	if res.Failure != nil {
+		t.Fatalf("glob failed: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 1 || !strings.Contains(res.Emits[0].Text, "deep.go") || !strings.Contains(res.Emits[0].Text, "root.go") || strings.Contains(res.Emits[0].Text, "ignore.txt") {
+		t.Fatalf("unexpected glob emit: %+v", res.Emits)
 	}
 }

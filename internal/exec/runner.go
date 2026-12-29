@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -487,6 +488,153 @@ func (r *Runner) Ls(ctx context.Context, target *val.TargetVal, path string) (*v
 		rows = append(rows, map[string]val.Value{"line": &val.StringVal{V: l}})
 	}
 	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
+}
+
+// Glob finds files matching pattern (supporting ** recursion) and returns a
+// structured Table(path, type, size) (@readonly).
+func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string) (*val.TableVal, *val.ExitVal, error) {
+	start := time.Now()
+	if r.isPureLocal(target) {
+		root, relPat := splitGlobRoot(pattern)
+		cols := []string{"path", "type", "size"}
+		var rows []map[string]val.Value
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil // skip unreadable subdirs
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil || rel == "." {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if !matchDoubleStar(relPat, relSlash) {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			typ := "file"
+			if d.IsDir() {
+				typ = "dir"
+			} else if info.Mode()&os.ModeSymlink != 0 {
+				typ = "symlink"
+			}
+			rows = append(rows, map[string]val.Value{
+				"path": &val.StringVal{V: filepath.ToSlash(p)},
+				"type": &val.StringVal{V: typ},
+				"size": &val.IntVal{V: info.Size()},
+			})
+			return nil
+		})
+		dur := time.Since(start)
+		if err != nil {
+			return nil, &val.ExitVal{Code: 1, Duration: dur, Effect: val.EffectReadonly}, err
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return val.ScalarString(rows[i]["path"]) < val.ScalarString(rows[j]["path"])
+		})
+		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
+	}
+
+	// Remote glob via find -path / -name.
+	root, relPat := splitGlobRoot(pattern)
+	namePat := filepath.Base(relPat)
+	cmd := fmt.Sprintf("find %s -name %s -printf '%%p\\t%%y\\t%%s\\n' 2>/dev/null || find %s -name %s",
+		shellQuote(root), shellQuote(namePat), shellQuote(root), shellQuote(namePat))
+	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly)
+	if err != nil {
+		return nil, ex, err
+	}
+	lines := v.(*val.LinesVal)
+	cols := []string{"path", "type", "size"}
+	rows := make([]map[string]val.Value, 0, len(lines.Lines))
+	for _, l := range lines.Lines {
+		if l == "" {
+			continue
+		}
+		parts := strings.Split(l, "\t")
+		if len(parts) == 3 {
+			typ := "file"
+			if parts[1] == "d" {
+				typ = "dir"
+			}
+			var sz int64
+			fmt.Sscanf(parts[2], "%d", &sz)
+			rows = append(rows, map[string]val.Value{
+				"path": &val.StringVal{V: parts[0]},
+				"type": &val.StringVal{V: typ},
+				"size": &val.IntVal{V: sz},
+			})
+		} else {
+			rows = append(rows, map[string]val.Value{
+				"path": &val.StringVal{V: l},
+				"type": &val.StringVal{V: "file"},
+				"size": &val.IntVal{V: 0},
+			})
+		}
+	}
+	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
+}
+
+// splitGlobRoot splits a pattern into the longest non-wildcard directory prefix
+// and the remaining relative pattern.
+func splitGlobRoot(pattern string) (string, string) {
+	clean := filepath.ToSlash(pattern)
+	parts := strings.Split(clean, "/")
+	i := 0
+	for i < len(parts) && !strings.ContainsAny(parts[i], "*?[") {
+		i++
+	}
+	if i == 0 {
+		return ".", clean
+	}
+	root := strings.Join(parts[:i], "/")
+	if root == "" {
+		root = "/"
+	}
+	if i >= len(parts) {
+		return root, "*"
+	}
+	return root, strings.Join(parts[i:], "/")
+}
+
+// matchDoubleStar matches slash-separated paths against a pattern supporting `**`.
+func matchDoubleStar(pattern, path string) bool {
+	return matchSegs(strings.Split(pattern, "/"), strings.Split(path, "/"))
+}
+
+func matchSegs(pat, path []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			// Skip consecutive ** segments.
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(path); i++ {
+				if matchSegs(pat[1:], path[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(path) == 0 {
+			return false
+		}
+		ok, err := filepath.Match(pat[0], path[0])
+		if err != nil || !ok {
+			return false
+		}
+		pat = pat[1:]
+		path = path[1:]
+	}
+	return len(path) == 0
 }
 
 // Keep io referenced cleanly if needed later; avoid unused import.

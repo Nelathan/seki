@@ -63,11 +63,17 @@ func (f *FailureReceipt) Format() string {
 	return sb.String()
 }
 
+// EmitOutput is a single explicit L1 projection from emit(...).
+type EmitOutput struct {
+	Label string `json:"label,omitempty"`
+	Text  string `json:"text"`
+}
+
 // CellResult is the L1 output returned to the model after evaluating a cell.
 type CellResult struct {
 	Turn     int
 	Receipts []string
-	Emits    []string
+	Emits    []EmitOutput
 	Failure  *FailureReceipt
 }
 
@@ -93,7 +99,7 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 		return res
 	}
 
-	if err := preflight.Check(cell, ev.Store.KindsSnapshot()); err != nil {
+	if err := preflight.Check(cell, ev.Store.MetaSnapshot()); err != nil {
 		step := 1
 		if d, ok := err.(*preflight.Diagnostic); ok {
 			step = d.Step
@@ -115,7 +121,7 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, res.Emits, res.Failure.Error)
+			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), res.Failure.Error)
 			return res
 		}
 
@@ -139,12 +145,12 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, res.Emits, err.Error())
+			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
 			return res
 		}
 
-		if emitted != "" {
-			res.Emits = append(res.Emits, emitted)
+		if emitted != nil {
+			res.Emits = append(res.Emits, *emitted)
 			// Bare emit(...) statements don't bind a new L2 handle unless assigned.
 			if bindName == "" {
 				continue
@@ -160,29 +166,56 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, res.Emits, err.Error())
+			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
 			return res
 		}
 		salvaged[entry.Name] = entry.Value.Summary()
 		res.Receipts = append(res.Receipts, val.FormatReceipt(entry.Name, entry.Value, entry.Exit, entry.Duration, entry.Effect))
 	}
 
-	ev.Store.AppendTurn(src, res.Receipts, res.Emits, "")
+	ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), "")
 	return res
 }
 
-func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Expr) (val.Value, *val.ExitVal, val.EffectClass, string, []store.EffectEntry, error) {
+func emitTexts(emits []EmitOutput) []string {
+	out := make([]string, len(emits))
+	for i, e := range emits {
+		out[i] = e.Text
+	}
+	return out
+}
+
+func exprLabel(e lang.Expr) string {
+	switch x := e.(type) {
+	case *lang.IdentExpr:
+		return x.Name
+	case *lang.FieldExpr:
+		return exprLabel(x.Object) + "." + x.Field
+	case *lang.PipeExpr:
+		lbl := exprLabel(x.Input)
+		for _, st := range x.Stages {
+			lbl += " | " + st.Verb
+		}
+		return lbl
+	case *lang.CallExpr:
+		return exprLabel(x.Callee) + "(...)"
+	default:
+		return ""
+	}
+}
+
+func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Expr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	switch e := expr.(type) {
 	case *lang.StringLit:
-		return &val.StringVal{V: e.Value}, nil, val.EffectReadonly, "", nil, nil
+		return &val.StringVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.IntLit:
-		return &val.IntVal{V: e.Value}, nil, val.EffectReadonly, "", nil, nil
+		return &val.IntVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.FloatLit:
-		return &val.FloatVal{V: e.Value}, nil, val.EffectReadonly, "", nil, nil
+		return &val.FloatVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.BoolLit:
-		return &val.BoolVal{V: e.Value}, nil, val.EffectReadonly, "", nil, nil
+		return &val.BoolVal{V: e.Value}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.NoneLit:
-		return &val.NoneVal{}, nil, val.EffectReadonly, "", nil, nil
+		return &val.NoneVal{}, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.ListLit:
 		items := make([]val.Value, len(e.Items))
 		var effs []store.EffectEntry
@@ -190,11 +223,11 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 			v, _, _, _, ef, err := ev.evalExpr(ctx, turn, step, it)
 			effs = append(effs, ef...)
 			if err != nil {
-				return nil, nil, val.EffectReadonly, "", effs, err
+				return nil, nil, val.EffectReadonly, nil, effs, err
 			}
 			items[i] = v
 		}
-		return &val.ListVal{Items: items}, nil, val.EffectReadonly, "", effs, nil
+		return &val.ListVal{Items: items}, nil, val.EffectReadonly, nil, effs, nil
 	case *lang.RecordLit:
 		fields := make(map[string]val.Value, len(e.Entries))
 		order := make([]string, 0, len(e.Entries))
@@ -203,48 +236,48 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 			v, _, _, _, ef, err := ev.evalExpr(ctx, turn, step, ent.Value)
 			effs = append(effs, ef...)
 			if err != nil {
-				return nil, nil, val.EffectReadonly, "", effs, err
+				return nil, nil, val.EffectReadonly, nil, effs, err
 			}
 			order = append(order, ent.Key)
 			fields[ent.Key] = v
 		}
-		return val.NewRecord(order, fields), nil, val.EffectReadonly, "", effs, nil
+		return val.NewRecord(order, fields), nil, val.EffectReadonly, nil, effs, nil
 	case *lang.IdentExpr:
 		entry, ok := ev.Store.Get(e.Name)
 		if !ok {
-			return nil, nil, val.EffectReadonly, "", nil, fmt.Errorf("unbound handle %q", e.Name)
+			return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("unbound handle %q", e.Name)
 		}
-		return entry.Value, nil, val.EffectReadonly, "", nil, nil
+		return entry.Value, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.FieldExpr:
 		obj, _, _, _, effs, err := ev.evalExpr(ctx, turn, step, e.Object)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 		if rec, ok := obj.(*val.RecordVal); ok {
 			v, exists := rec.Fields[e.Field]
 			if !exists {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("field %q not found on Record (available: %s)", e.Field, strings.Join(rec.Order, ", "))
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("field %q not found on Record (available: %s)", e.Field, strings.Join(rec.Order, ", "))
 			}
-			return v, nil, val.EffectReadonly, "", effs, nil
+			return v, nil, val.EffectReadonly, nil, effs, nil
 		}
 		if jv, ok := obj.(*val.JsonVal); ok {
 			if m, ok := jv.Parsed.(map[string]any); ok {
 				if rawVal, exists := m[e.Field]; exists {
-					return val.FromJSONValue(rawVal), nil, val.EffectReadonly, "", effs, nil
+					return val.FromJSONValue(rawVal), nil, val.EffectReadonly, nil, effs, nil
 				}
 			}
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("field %q not found on Json object", e.Field)
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("field %q not found on Json object", e.Field)
 		}
-		return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("cannot access field %q on %s", e.Field, obj.Kind())
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("cannot access field %q on %s", e.Field, obj.Kind())
 	case *lang.IndexExpr:
 		obj, _, _, _, effs, err := ev.evalExpr(ctx, turn, step, e.Object)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 		idxVal, _, _, _, eff2, err := ev.evalExpr(ctx, turn, step, e.Index)
 		effs = append(effs, eff2...)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 		if i, ok := idxVal.(*val.IntVal); ok {
 			switch x := obj.(type) {
@@ -254,38 +287,38 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 					idx = len(x.Lines) + idx
 				}
 				if idx < 0 || idx >= len(x.Lines) {
-					return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("line index %d out of range (0..%d)", i.V, len(x.Lines)-1)
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("line index %d out of range (0..%d)", i.V, len(x.Lines)-1)
 				}
-				return &val.StringVal{V: x.Lines[idx]}, nil, val.EffectReadonly, "", effs, nil
+				return &val.StringVal{V: x.Lines[idx]}, nil, val.EffectReadonly, nil, effs, nil
 			case *val.ListVal:
 				idx := int(i.V)
 				if idx < 0 {
 					idx = len(x.Items) + idx
 				}
 				if idx < 0 || idx >= len(x.Items) {
-					return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("list index %d out of range (0..%d)", i.V, len(x.Items)-1)
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("list index %d out of range (0..%d)", i.V, len(x.Items)-1)
 				}
-				return x.Items[idx], nil, val.EffectReadonly, "", effs, nil
+				return x.Items[idx], nil, val.EffectReadonly, nil, effs, nil
 			case *val.TableVal:
 				idx := int(i.V)
 				if idx < 0 {
 					idx = len(x.Rows) + idx
 				}
 				if idx < 0 || idx >= len(x.Rows) {
-					return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("row index %d out of range (0..%d)", i.V, len(x.Rows)-1)
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("row index %d out of range (0..%d)", i.V, len(x.Rows)-1)
 				}
-				return val.NewRecord(x.Columns, x.Rows[idx]), nil, val.EffectReadonly, "", effs, nil
+				return val.NewRecord(x.Columns, x.Rows[idx]), nil, val.EffectReadonly, nil, effs, nil
 			}
 		}
 		if s, ok := idxVal.(*val.StringVal); ok {
 			if rec, ok := obj.(*val.RecordVal); ok {
 				if fv, exists := rec.Fields[s.V]; exists {
-					return fv, nil, val.EffectReadonly, "", effs, nil
+					return fv, nil, val.EffectReadonly, nil, effs, nil
 				}
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("key %q not found in Record", s.V)
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("key %q not found in Record", s.V)
 			}
 		}
-		return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("cannot index %s with %s", obj.Kind(), idxVal.Kind())
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("cannot index %s with %s", obj.Kind(), idxVal.Kind())
 	case *lang.FallbackExpr:
 		v, ex, efClass, em, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
 		if err == nil {
@@ -298,7 +331,7 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 	case *lang.PipeExpr:
 		return ev.evalPipe(ctx, turn, step, e)
 	default:
-		return nil, nil, val.EffectReadonly, "", nil, fmt.Errorf("unsupported expression type %T", expr)
+		return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("unsupported expression type %T", expr)
 	}
 }
 
@@ -321,28 +354,28 @@ func (ev *Evaluator) evalArgs(ctx context.Context, turn, step int, args []lang.A
 	return pos, kw, effs, nil
 }
 
-func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr) (val.Value, *val.ExitVal, val.EffectClass, string, []store.EffectEntry, error) {
+func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	// Builtin function call
 	if id, ok := call.Callee.(*lang.IdentExpr); ok {
 		pos, kw, effs, err := ev.evalArgs(ctx, turn, step, call.Args)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 		switch id.Name {
 		case "local":
-			return val.LocalTarget(), nil, val.EffectReadonly, "", effs, nil
+			return val.LocalTarget(), nil, val.EffectReadonly, nil, effs, nil
 		case "ssh":
 			if len(pos) < 1 {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("ssh(host) requires a host string")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("ssh(host) requires a host string")
 			}
 			host, ok := pos[0].(*val.StringVal)
 			if !ok {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("ssh(host) expects String, got %s", pos[0].Kind())
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("ssh(host) expects String, got %s", pos[0].Kind())
 			}
-			return &val.TargetVal{Hops: []val.TargetHop{{Kind: "ssh", Arg: host.V}}}, nil, val.EffectReadonly, "", effs, nil
+			return &val.TargetVal{Hops: []val.TargetHop{{Kind: "ssh", Arg: host.V}}}, nil, val.EffectReadonly, nil, effs, nil
 		case "emit":
 			if len(pos) < 1 {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("emit(expr, max_bytes=4096) requires an expression")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("emit(expr, max_bytes=4096) requires an expression")
 			}
 			maxBytes := preflight.DefaultEmitMaxBytes
 			if mb, ok := kw["max_bytes"]; ok {
@@ -352,27 +385,27 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			proj := pos[0].Project()
 			if len(proj) > maxBytes {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf(
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf(
 					"emit projection is %s (exceeds max_bytes=%s); slice with `| tail N` or `| head N` or pass max_bytes=%d",
 					val.FormatBytes(len(proj)), val.FormatBytes(maxBytes), min(len(proj), preflight.HardEmitMaxBytes),
 				)
 			}
-			return pos[0], nil, val.EffectReadonly, string(proj), effs, nil
+			return pos[0], nil, val.EffectReadonly, &EmitOutput{Label: exprLabel(call.Args[0].Value), Text: string(proj)}, effs, nil
 		case "fail":
 			msg := "explicit fail()"
 			if len(pos) > 0 {
 				msg = val.ScalarString(pos[0])
 			}
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("%s", msg)
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("%s", msg)
 		case "compact":
 			if len(pos) < 3 {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("compact(from_turn, to_turn, summary) requires 3 arguments")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn, to_turn, summary) requires 3 arguments")
 			}
 			fromI, ok1 := pos[0].(*val.IntVal)
 			toI, ok2 := pos[1].(*val.IntVal)
 			sumS, ok3 := pos[2].(*val.StringVal)
 			if !ok1 || !ok2 || !ok3 {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("compact(from_turn: Int, to_turn: Int, summary: String) argument type mismatch")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn: Int, to_turn: Int, summary: String) argument type mismatch")
 			}
 			rec := ev.Store.RecordCompaction(int(fromI.V), int(toI.V), sumS.V)
 			out := val.NewRecord([]string{"from_turn", "to_turn", "summary"}, map[string]val.Value{
@@ -380,14 +413,14 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 				"to_turn":   &val.IntVal{V: int64(rec.ToTurn)},
 				"summary":   &val.StringVal{V: rec.Summary},
 			})
-			return out, nil, val.EffectReadonly, "", effs, nil
+			return out, nil, val.EffectReadonly, nil, effs, nil
 		case "preview":
 			if len(pos) < 1 {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("preview(template, bind={...}) requires a template string")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("preview(template, bind={...}) requires a template string")
 			}
 			tpl, ok := pos[0].(*val.StringVal)
 			if !ok {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("preview template must be String, got %s", pos[0].Kind())
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("preview template must be String, got %s", pos[0].Kind())
 			}
 			rendered := tpl.V
 			var bindRec *val.RecordVal
@@ -402,7 +435,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 					rendered = strings.ReplaceAll(rendered, "{"+k+"}", val.ScalarString(bindRec.Fields[k]))
 				}
 			}
-			return &val.StringVal{V: rendered}, nil, val.EffectReadonly, "", effs, nil
+			return &val.StringVal{V: rendered}, nil, val.EffectReadonly, nil, effs, nil
 		case "handles":
 			list := ev.Store.ListHandles()
 			cols := []string{"name", "summary", "effect"}
@@ -414,7 +447,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 					"effect":  &val.StringVal{V: string(h.Effect)},
 				})
 			}
-			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, "", effs, nil
+			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
 		case "effects":
 			list := ev.Store.ListEffects()
 			cols := []string{"seq", "turn", "step", "class", "action", "undo"}
@@ -429,9 +462,9 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 					"undo":   &val.StringVal{V: e.Undo},
 				})
 			}
-			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, "", effs, nil
+			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
 		default:
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("unknown function %q", id.Name)
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown function %q", id.Name)
 		}
 	}
 
@@ -439,7 +472,7 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 	if fe, ok := call.Callee.(*lang.FieldExpr); ok {
 		pos, kw, effs, err := ev.evalArgs(ctx, turn, step, call.Args)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 
 		// l3 namespace
@@ -457,21 +490,21 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 						toT = int(iv.V)
 					}
 				}
-				return ev.Store.ZoomL3(fromT, toT), nil, val.EffectReadonly, "", effs, nil
+				return ev.Store.ZoomL3(fromT, toT), nil, val.EffectReadonly, nil, effs, nil
 			case "search":
 				if len(pos) < 1 {
-					return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("l3.search(pattern) requires a pattern string")
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("l3.search(pattern) requires a pattern string")
 				}
-				return ev.Store.SearchL3(val.ScalarString(pos[0])), nil, val.EffectReadonly, "", effs, nil
+				return ev.Store.SearchL3(val.ScalarString(pos[0])), nil, val.EffectReadonly, nil, effs, nil
 			default:
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("unknown l3 method %q", fe.Field)
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown l3 method %q", fe.Field)
 			}
 		}
 
 		obj, _, _, _, objEffs, err := ev.evalExpr(ctx, turn, step, fe.Object)
 		effs = append(objEffs, effs...)
 		if err != nil {
-			return nil, nil, val.EffectReadonly, "", effs, err
+			return nil, nil, val.EffectReadonly, nil, effs, err
 		}
 
 		switch recv := obj.(type) {
@@ -480,41 +513,47 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 		case *val.RunningHandleVal:
 			return ev.evalJobMethod(ctx, turn, step, recv, fe.Field, pos, effs)
 		default:
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("%s has no method %q", recv.Kind(), fe.Field)
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("%s has no method %q", recv.Kind(), fe.Field)
 		}
 	}
 
-	return nil, nil, val.EffectReadonly, "", nil, fmt.Errorf("expression is not callable")
+	return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("expression is not callable")
 }
 
-func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, string, []store.EffectEntry, error) {
+func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	switch method {
 	case "ct":
 		if len(pos) < 1 {
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("target.ct(id) requires a container ID")
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.ct(id) requires a container ID")
 		}
-		return target.WithHop("ct", val.ScalarString(pos[0])), nil, val.EffectReadonly, "", effs, nil
+		return target.WithHop("ct", val.ScalarString(pos[0])), nil, val.EffectReadonly, nil, effs, nil
 	case "docker":
 		if len(pos) < 1 {
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("target.docker(name) requires a container name")
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.docker(name) requires a container name")
 		}
-		return target.WithHop("docker", val.ScalarString(pos[0])), nil, val.EffectReadonly, "", effs, nil
+		return target.WithHop("docker", val.ScalarString(pos[0])), nil, val.EffectReadonly, nil, effs, nil
 	case "read":
 		if len(pos) < 1 {
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("target.read(path) requires a file path")
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.read(path) requires a file path")
 		}
 		lines, ex, err := ev.Runner.Read(ctx, target, val.ScalarString(pos[0]))
-		return lines, ex, val.EffectReadonly, "", effs, err
+		return lines, ex, val.EffectReadonly, nil, effs, err
 	case "ls":
 		p := "."
 		if len(pos) >= 1 {
 			p = val.ScalarString(pos[0])
 		}
 		tbl, ex, err := ev.Runner.Ls(ctx, target, p)
-		return tbl, ex, val.EffectReadonly, "", effs, err
+		return tbl, ex, val.EffectReadonly, nil, effs, err
+	case "glob":
+		if len(pos) < 1 {
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.glob(pattern) requires a glob pattern string")
+		}
+		tbl, ex, err := ev.Runner.Glob(ctx, target, val.ScalarString(pos[0]))
+		return tbl, ex, val.EffectReadonly, nil, effs, err
 	case "write":
 		if len(pos) < 2 {
-			return nil, nil, val.EffectCompensable, "", effs, fmt.Errorf("target.write(path, content) requires path and content")
+			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.write(path, content) requires path and content")
 		}
 		path := val.ScalarString(pos[0])
 		content := string(pos[1].Project())
@@ -533,10 +572,10 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		if dryRun {
 			cls = val.EffectReadonly
 		}
-		return ex, ex, cls, "", effs, err
+		return ex, ex, cls, nil, effs, err
 	case "exec", "run":
 		if len(pos) < 1 {
-			return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("target.%s(cmd) requires a command string", method)
+			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.%s(cmd) requires a command string", method)
 		}
 		cmdStr := val.ScalarString(pos[0])
 		timeout := 30 * time.Second
@@ -546,7 +585,7 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		if tv, ok := kw["timeout"]; ok {
 			d, err := time.ParseDuration(val.ScalarString(tv))
 			if err != nil {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("invalid timeout %q; use Go duration like \"30s\" or \"500ms\"", val.ScalarString(tv))
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid timeout %q; use Go duration like \"30s\" or \"500ms\"", val.ScalarString(tv))
 			}
 			timeout = d
 		}
@@ -564,7 +603,7 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			case "@readonly", "readonly":
 				effect = val.EffectReadonly
 			default:
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("invalid effect=%q; use @readonly, @compensable, or @irreversible", val.ScalarString(efv))
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid effect=%q; use @readonly, @compensable, or @irreversible", val.ScalarString(efv))
 			}
 		}
 		if effect != val.EffectReadonly {
@@ -583,20 +622,20 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		} else {
 			v, ex, err = ev.Runner.Exec(ctx, target, cmdStr, timeout, onTimeout, effect)
 		}
-		return v, ex, effect, "", effs, err
+		return v, ex, effect, nil, effs, err
 	default:
-		return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("unknown Target method %q", method)
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown Target method %q", method)
 	}
 }
 
-func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, string, []store.EffectEntry, error) {
+func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	switch method {
 	case "status":
 		rec, err := ev.Runner.JobStatus(job.ID)
-		return rec, nil, val.EffectReadonly, "", effs, err
+		return rec, nil, val.EffectReadonly, nil, effs, err
 	case "inspect":
 		rec, err := ev.Runner.JobInspect(job.ID)
-		return rec, nil, val.EffectReadonly, "", effs, err
+		return rec, nil, val.EffectReadonly, nil, effs, err
 	case "tail":
 		n := 50
 		if len(pos) >= 1 {
@@ -605,42 +644,42 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 			}
 		}
 		lines, err := ev.Runner.JobTail(job.ID, n)
-		return lines, nil, val.EffectReadonly, "", effs, err
+		return lines, nil, val.EffectReadonly, nil, effs, err
 	case "wait":
 		var timeout time.Duration
 		if len(pos) >= 1 {
 			d, err := time.ParseDuration(val.ScalarString(pos[0]))
 			if err != nil {
-				return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("invalid wait duration %q", val.ScalarString(pos[0]))
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid wait duration %q", val.ScalarString(pos[0]))
 			}
 			timeout = d
 		}
 		ex, err := ev.Runner.JobWait(ctx, job.ID, timeout)
-		return ex, ex, val.EffectReadonly, "", effs, err
+		return ex, ex, val.EffectReadonly, nil, effs, err
 	case "kill":
 		ef := ev.Store.LogEffect(turn, step, val.EffectIrreversible, fmt.Sprintf("kill job %s (%s)", job.ID, job.Cmd), "")
 		effs = append(effs, ef)
 		ex, err := ev.Runner.JobKill(job.ID)
-		return ex, ex, val.EffectIrreversible, "", effs, err
+		return ex, ex, val.EffectIrreversible, nil, effs, err
 	default:
-		return nil, nil, val.EffectReadonly, "", effs, fmt.Errorf("unknown RunningHandle method %q", method)
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown RunningHandle method %q", method)
 	}
 }
 
-func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.PipeExpr) (val.Value, *val.ExitVal, val.EffectClass, string, []store.EffectEntry, error) {
+func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.PipeExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	cur, ex, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, pipe.Input)
 	if err != nil {
-		return nil, ex, efClass, "", effs, err
+		return nil, ex, efClass, nil, effs, err
 	}
 
 	for _, st := range pipe.Stages {
 		var stageErr error
 		cur, stageErr = ev.applyPipeStage(ctx, turn, step, cur, st)
 		if stageErr != nil {
-			return nil, ex, efClass, "", effs, stageErr
+			return nil, ex, efClass, nil, effs, stageErr
 		}
 	}
-	return cur, ex, efClass, "", effs, nil
+	return cur, ex, efClass, nil, effs, nil
 }
 
 func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input val.Value, st lang.PipeStage) (val.Value, error) {

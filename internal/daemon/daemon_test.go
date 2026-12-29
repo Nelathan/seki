@@ -50,7 +50,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 	if err != nil || !r2.OK {
 		t.Fatalf("turn 2 failed: err=%v resp=%+v", err, r2)
 	}
-	if len(r2.Emits) != 1 || strings.TrimSpace(r2.Emits[0]) != "3" {
+	if len(r2.Emits) != 1 || strings.TrimSpace(r2.Emits[0].Text) != "3" {
 		t.Fatalf("expected count=3 from persisted L2 handle, got: %+v", r2.Emits)
 	}
 

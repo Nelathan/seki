@@ -85,13 +85,26 @@ func (s *SessionStore) Get(name string) (*HandleEntry, bool) {
 	return e, ok
 }
 
-// KindsSnapshot returns a snapshot of bound handle names -> Kinds for preflight.
-func (s *SessionStore) KindsSnapshot() map[string]val.Kind {
+// MetaSnapshot returns a snapshot of bound handle names -> Kind + projected byte size for preflight.
+func (s *SessionStore) MetaSnapshot() map[string]val.HandleMeta {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]val.Kind, len(s.handles))
+	out := make(map[string]val.HandleMeta, len(s.handles))
 	for k, e := range s.handles {
-		out[k] = e.Value.Kind()
+		sz := 0
+		switch x := e.Value.(type) {
+		case *val.LinesVal:
+			sz = x.Bytes
+		case *val.BlobVal:
+			sz = len(x.Data)
+		case *val.JsonVal:
+			sz = len(x.Raw)
+		case *val.StringVal:
+			sz = len(x.V)
+		default:
+			sz = len(e.Value.Project())
+		}
+		out[k] = val.HandleMeta{Kind: e.Value.Kind(), ByteSize: sz}
 	}
 	return out
 }
