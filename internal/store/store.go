@@ -6,8 +6,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Nelathan/seki/internal/lang"
 	"github.com/Nelathan/seki/internal/val"
 )
+
+// RecipeEntry is an immutable named L2 recipe (`fn name(params) { ... }`).
+// Storing Source alongside the parsed AST keeps persistence closure-free.
+type RecipeEntry struct {
+	Name      string
+	Params    []string
+	Body      []lang.Stmt
+	Source    string
+	CreatedAt time.Time
+}
 
 // HandleEntry is a single immutable L2 binding.
 type HandleEntry struct {
@@ -56,6 +67,8 @@ type SessionStore struct {
 	ID          string
 	handles     map[string]*HandleEntry
 	handleOrder []string
+	recipes     map[string]*RecipeEntry
+	recipeOrder []string
 	nextAutoID  int
 	effects     []EffectEntry
 	turns       []TurnRecord
@@ -66,7 +79,60 @@ func NewSessionStore(id string) *SessionStore {
 	return &SessionStore{
 		ID:      id,
 		handles: make(map[string]*HandleEntry),
+		recipes: make(map[string]*RecipeEntry),
 	}
+}
+
+// DefineRecipe records an immutable named L2 recipe.
+func (s *SessionStore) DefineRecipe(name string, params []string, body []lang.Stmt, source string) (*RecipeEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.handles[name]; exists {
+		return nil, fmt.Errorf("name %q is already bound as an L2 handle; choose a different recipe name", name)
+	}
+	if _, exists := s.recipes[name]; exists {
+		return nil, fmt.Errorf("recipe %q is immutable and already defined; define a new name instead", name)
+	}
+	entry := &RecipeEntry{
+		Name:      name,
+		Params:    append([]string(nil), params...),
+		Body:      body,
+		Source:    source,
+		CreatedAt: time.Now().UTC(),
+	}
+	s.recipes[name] = entry
+	s.recipeOrder = append(s.recipeOrder, name)
+	return entry, nil
+}
+
+// GetRecipe returns a bound L2 recipe if present.
+func (s *SessionStore) GetRecipe(name string) (*RecipeEntry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.recipes[name]
+	return r, ok
+}
+
+// ListRecipes returns all defined L2 recipes in definition order.
+func (s *SessionStore) ListRecipes() []*RecipeEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*RecipeEntry, 0, len(s.recipeOrder))
+	for _, name := range s.recipeOrder {
+		out = append(out, s.recipes[name])
+	}
+	return out
+}
+
+// RecipeArities returns a snapshot of recipe name -> parameter count for preflight.
+func (s *SessionStore) RecipeArities() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int, len(s.recipes))
+	for k, r := range s.recipes {
+		out[k] = len(r.Params)
+	}
+	return out
 }
 
 // Has reports whether a handle name is already bound in L2.

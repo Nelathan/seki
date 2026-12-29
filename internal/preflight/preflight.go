@@ -113,22 +113,96 @@ var builtinHints = map[string]string{
 }
 
 // Check runs sub-second static validation over a parsed cell against the
-// current immutable L2 handle table before any statement executes.
-func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta) error {
+// current immutable L2 handle table and named recipes before any statement executes.
+func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingRecipes map[string]int) error {
 	scope := make(map[string]val.HandleMeta, len(existingHandles)+len(cell.Stmts))
 	for k, v := range existingHandles {
 		scope[k] = v
+	}
+	recipes := make(map[string]int, len(existingRecipes))
+	for k, v := range existingRecipes {
+		recipes[k] = v
 	}
 
 	for idx, stmt := range cell.Stmts {
 		step := idx + 1
 		switch s := stmt.(type) {
+		case *lang.FnStmt:
+			if _, exists := scope[s.Name]; exists {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("name %q is already bound as an L2 handle; choose a different recipe name", s.Name),
+				}
+			}
+			if _, exists := recipes[s.Name]; exists {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("recipe %q is immutable and already defined; choose a new name (e.g. %s_2)", s.Name, s.Name),
+				}
+			}
+			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || s.Name == "l3" {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("cannot define recipe with reserved name %q; choose a different name", s.Name),
+				}
+			}
+			// Check recipe body in a child scope containing parameters + current L2 handles.
+			fnScope := make(map[string]val.HandleMeta, len(scope)+len(s.Params)+len(s.Body))
+			for k, v := range scope {
+				fnScope[k] = v
+			}
+			localNames := make(map[string]bool, len(s.Params))
+			for _, p := range s.Params {
+				fnScope[p] = val.HandleMeta{}
+				localNames[p] = true
+			}
+			// Register arity before checking body so self-recursive calls validate cleanly.
+			recipes[s.Name] = len(s.Params)
+			for _, bs := range s.Body {
+				switch b := bs.(type) {
+				case *lang.AssignStmt:
+					if localNames[b.Name] {
+						return &Diagnostic{
+							Step:    step,
+							Span:    b.Span,
+							Message: fmt.Sprintf("local %q in fn %s is immutable and already bound; bind a new name", b.Name, s.Name),
+						}
+					}
+					if _, isBuiltin := builtinFuncs[b.Name]; isBuiltin || b.Name == "l3" {
+						return &Diagnostic{
+							Step:    step,
+							Span:    b.Span,
+							Message: fmt.Sprintf("cannot bind reserved name %q inside fn %s", b.Name, s.Name),
+						}
+					}
+					k, err := checkExpr(step, b.Expr, fnScope, recipes, false)
+					if err != nil {
+						return err
+					}
+					fnScope[b.Name] = val.HandleMeta{Kind: k}
+					localNames[b.Name] = true
+				case *lang.ExprStmt:
+					if _, err := checkExpr(step, b.Expr, fnScope, recipes, false); err != nil {
+						return err
+					}
+				}
+			}
 		case *lang.AssignStmt:
 			if _, exists := scope[s.Name]; exists {
 				return &Diagnostic{
 					Step:    step,
 					Span:    s.Span,
 					Message: fmt.Sprintf("handle %q is immutable and already bound; bind a new name (e.g. %s_2)", s.Name, s.Name),
+				}
+			}
+			if _, exists := recipes[s.Name]; exists {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("name %q is already defined as a recipe; choose a different handle name", s.Name),
 				}
 			}
 			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || s.Name == "l3" {
@@ -138,13 +212,13 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta) error {
 					Message: fmt.Sprintf("cannot bind reserved name %q; choose a different handle name", s.Name),
 				}
 			}
-			kind, err := checkExpr(step, s.Expr, scope, false)
+			kind, err := checkExpr(step, s.Expr, scope, recipes, false)
 			if err != nil {
 				return err
 			}
 			scope[s.Name] = val.HandleMeta{Kind: kind}
 		case *lang.ExprStmt:
-			if _, err := checkExpr(step, s.Expr, scope, false); err != nil {
+			if _, err := checkExpr(step, s.Expr, scope, recipes, false); err != nil {
 				return err
 			}
 		}
@@ -152,7 +226,7 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta) error {
 	return nil
 }
 
-func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWherePredicate bool) (val.Kind, error) {
+func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipes map[string]int, inWherePredicate bool) (val.Kind, error) {
 	switch e := expr.(type) {
 	case *lang.StringLit:
 		return val.KindString, nil
@@ -166,14 +240,14 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		return val.KindNone, nil
 	case *lang.ListLit:
 		for _, it := range e.Items {
-			if _, err := checkExpr(step, it, scope, false); err != nil {
+			if _, err := checkExpr(step, it, scope, recipes, false); err != nil {
 				return "", err
 			}
 		}
 		return val.KindList, nil
 	case *lang.RecordLit:
 		for _, ent := range e.Entries {
-			if _, err := checkExpr(step, ent.Value, scope, false); err != nil {
+			if _, err := checkExpr(step, ent.Value, scope, recipes, false); err != nil {
 				return "", err
 			}
 		}
@@ -188,6 +262,13 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		if k, ok := builtinFuncs[e.Name]; ok {
 			return k, nil
 		}
+		if _, ok := recipes[e.Name]; ok {
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("recipe %q cannot be used as a bare value; call it with %s(...)", e.Name, e.Name),
+			}
+		}
 		if inWherePredicate {
 			// Inside `where`, bare identifiers like `line` or column names are row fields.
 			return "", nil
@@ -198,7 +279,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 			Message: fmt.Sprintf("unbound handle %q; check spelling or run `handles()` to list bound L2 handles", e.Name),
 		}
 	case *lang.FieldExpr:
-		objKind, err := checkExpr(step, e.Object, scope, inWherePredicate)
+		objKind, err := checkExpr(step, e.Object, scope, recipes, inWherePredicate)
 		if err != nil {
 			return "", err
 		}
@@ -238,44 +319,44 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		}
 		return "", nil
 	case *lang.IndexExpr:
-		if _, err := checkExpr(step, e.Object, scope, false); err != nil {
+		if _, err := checkExpr(step, e.Object, scope, recipes, false); err != nil {
 			return "", err
 		}
-		if _, err := checkExpr(step, e.Index, scope, false); err != nil {
+		if _, err := checkExpr(step, e.Index, scope, recipes, false); err != nil {
 			return "", err
 		}
 		return "", nil
 	case *lang.SliceExpr:
-		objKind, err := checkExpr(step, e.Object, scope, false)
+		objKind, err := checkExpr(step, e.Object, scope, recipes, false)
 		if err != nil {
 			return "", err
 		}
 		if e.Start != nil {
-			if _, err := checkExpr(step, e.Start, scope, false); err != nil {
+			if _, err := checkExpr(step, e.Start, scope, recipes, false); err != nil {
 				return "", err
 			}
 		}
 		if e.End != nil {
-			if _, err := checkExpr(step, e.End, scope, false); err != nil {
+			if _, err := checkExpr(step, e.End, scope, recipes, false); err != nil {
 				return "", err
 			}
 		}
 		return objKind, nil
 	case *lang.BinaryExpr:
 		if e.Op == "&&" || e.Op == "||" {
-			if _, err := checkExpr(step, e.Left, scope, inWherePredicate); err != nil {
+			if _, err := checkExpr(step, e.Left, scope, recipes, inWherePredicate); err != nil {
 				return "", err
 			}
-			if _, err := checkExpr(step, e.Right, scope, inWherePredicate); err != nil {
+			if _, err := checkExpr(step, e.Right, scope, recipes, inWherePredicate); err != nil {
 				return "", err
 			}
 			return val.KindBool, nil
 		}
-		lk, err := checkExpr(step, e.Left, scope, inWherePredicate)
+		lk, err := checkExpr(step, e.Left, scope, recipes, inWherePredicate)
 		if err != nil {
 			return "", err
 		}
-		rk, err := checkExpr(step, e.Right, scope, false)
+		rk, err := checkExpr(step, e.Right, scope, recipes, false)
 		if err != nil {
 			return "", err
 		}
@@ -295,7 +376,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 			return val.KindBool, nil
 		}
 	case *lang.UnaryExpr:
-		ok, err := checkExpr(step, e.Expr, scope, inWherePredicate)
+		ok, err := checkExpr(step, e.Expr, scope, recipes, inWherePredicate)
 		if err != nil {
 			return "", err
 		}
@@ -307,14 +388,14 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		return "", &Diagnostic{
 			Step:    step,
 			Span:    e.Span,
-			Message: "lambdas (`x => ...`) are inline-only inside `| map`, `| each`, or `| where` (not L2 handle values)",
+			Message: "lambdas (`x => ...`) are inline-only inside `| map`, `| each`, or `| where` (or define a named recipe with `fn name(x) { ... }`)",
 		}
 	case *lang.FallbackExpr:
-		lk, err := checkExpr(step, e.Left, scope, false)
+		lk, err := checkExpr(step, e.Left, scope, recipes, false)
 		if err != nil {
 			return "", err
 		}
-		rk, err := checkExpr(step, e.Right, scope, false)
+		rk, err := checkExpr(step, e.Right, scope, recipes, false)
 		if err != nil {
 			return "", err
 		}
@@ -323,24 +404,45 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		}
 		return rk, nil
 	case *lang.CallExpr:
-		return checkCall(step, e, scope)
+		return checkCall(step, e, scope, recipes)
 	case *lang.PipeExpr:
-		return checkPipe(step, e, scope)
+		return checkPipe(step, e, scope, recipes)
 	default:
 		return "", nil
 	}
 }
 
-func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (val.Kind, error) {
+func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, recipes map[string]int) (val.Kind, error) {
 	// Validate arguments first.
 	for _, a := range call.Args {
-		if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+		if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
 			return "", err
 		}
 	}
 
 	switch callee := call.Callee.(type) {
 	case *lang.IdentExpr:
+		if arity, isRecipe := recipes[callee.Name]; isRecipe {
+			posCount := 0
+			for _, a := range call.Args {
+				if a.Name != "" {
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    a.Span,
+						Message: fmt.Sprintf("recipe %q takes positional arguments only (unexpected %s=)", callee.Name, a.Name),
+					}
+				}
+				posCount++
+			}
+			if posCount != arity {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: fmt.Sprintf("recipe %q expects %d argument(s), got %d", callee.Name, arity, posCount),
+				}
+			}
+			return "", nil
+		}
 		retKind, ok := builtinFuncs[callee.Name]
 		if !ok {
 			if _, bound := scope[callee.Name]; bound {
@@ -399,7 +501,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (
 		}
 		return retKind, nil
 	case *lang.FieldExpr:
-		retKind, err := checkExpr(step, callee, scope, false)
+		retKind, err := checkExpr(step, callee, scope, recipes, false)
 		if err != nil {
 			return "", err
 		}
@@ -450,12 +552,12 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta) (
 		}
 		return retKind, nil
 	default:
-		return checkExpr(step, call.Callee, scope, false)
+		return checkExpr(step, call.Callee, scope, recipes, false)
 	}
 }
 
-func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (val.Kind, error) {
-	curKind, err := checkExpr(step, pipe.Input, scope, false)
+func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, recipes map[string]int) (val.Kind, error) {
+	curKind, err := checkExpr(step, pipe.Input, scope, recipes, false)
 	if err != nil {
 		return "", err
 	}
@@ -482,11 +584,11 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 			}
 			if lam, ok := st.Args[0].Value.(*lang.LambdaExpr); ok {
 				child := childScopeWith(scope, lam.Param, elemKindFor(curKind))
-				if _, err := checkExpr(step, lam.Body, child, false); err != nil {
+				if _, err := checkExpr(step, lam.Body, child, recipes, false); err != nil {
 					return "", err
 				}
 			} else {
-				if _, err := checkExpr(step, st.Args[0].Value, scope, true); err != nil {
+				if _, err := checkExpr(step, st.Args[0].Value, scope, recipes, true); err != nil {
 					return "", err
 				}
 			}
@@ -507,7 +609,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				}
 			}
 			child := childScopeWith(scope, lam.Param, elemKindFor(curKind))
-			bodyKind, err := checkExpr(step, lam.Body, child, false)
+			bodyKind, err := checkExpr(step, lam.Body, child, recipes, false)
 			if err != nil {
 				return "", err
 			}
@@ -525,7 +627,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				}
 			}
 			for _, a := range st.Args {
-				if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+				if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
 					return "", err
 				}
 			}
@@ -539,7 +641,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				}
 			}
 			for _, a := range st.Args {
-				if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+				if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
 					return "", err
 				}
 			}
@@ -561,7 +663,7 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				}
 			}
 			if len(st.Args) == 1 {
-				if _, err := checkExpr(step, st.Args[0].Value, scope, false); err != nil {
+				if _, err := checkExpr(step, st.Args[0].Value, scope, recipes, false); err != nil {
 					return "", err
 				}
 			}

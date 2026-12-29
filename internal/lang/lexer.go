@@ -45,9 +45,10 @@ const (
 )
 
 type Token struct {
-	Kind TokenKind
-	Text string
-	Span Span
+	Kind   TokenKind
+	Text   string
+	Span   Span
+	Offset int
 }
 
 func Tokenize(src string) ([]Token, error) {
@@ -86,11 +87,12 @@ func Tokenize(src string) ([]Token, error) {
 		}
 
 		sp := Span{Line: line, Col: col}
+		tokStart := i
 
 		// Newline
 		if ch == '\n' {
 			advance()
-			tokens = append(tokens, Token{Kind: TokNewline, Text: "\n", Span: sp})
+			tokens = append(tokens, Token{Kind: TokNewline, Text: "\n", Span: sp, Offset: tokStart})
 			continue
 		}
 
@@ -101,6 +103,7 @@ func Tokenize(src string) ([]Token, error) {
 			if err != nil {
 				return nil, err
 			}
+			tok.Offset = tokStart
 			tokens = append(tokens, tok)
 			continue
 		}
@@ -111,6 +114,7 @@ func Tokenize(src string) ([]Token, error) {
 			if err != nil {
 				return nil, err
 			}
+			tok.Offset = tokStart
 			tokens = append(tokens, tok)
 			continue
 		}
@@ -132,7 +136,7 @@ func Tokenize(src string) ([]Token, error) {
 			}
 			text := src[start:i]
 			advance() // consume closing '`'
-			tokens = append(tokens, Token{Kind: TokString, Text: text, Span: sp})
+			tokens = append(tokens, Token{Kind: TokString, Text: text, Span: sp, Offset: tokStart})
 			continue
 		}
 
@@ -168,7 +172,7 @@ func Tokenize(src string) ([]Token, error) {
 			if isFloat {
 				kind = TokFloat
 			}
-			tokens = append(tokens, Token{Kind: kind, Text: src[start:i], Span: sp})
+			tokens = append(tokens, Token{Kind: kind, Text: src[start:i], Span: sp, Offset: tokStart})
 			continue
 		}
 
@@ -183,7 +187,7 @@ func Tokenize(src string) ([]Token, error) {
 				}
 				advance()
 			}
-			tokens = append(tokens, Token{Kind: TokIdent, Text: src[start:i], Span: sp})
+			tokens = append(tokens, Token{Kind: TokIdent, Text: src[start:i], Span: sp, Offset: tokStart})
 			continue
 		}
 
@@ -194,37 +198,37 @@ func Tokenize(src string) ([]Token, error) {
 			case "=>":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokArrow, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokArrow, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case "==":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokEq, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokEq, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case "!=":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokNeq, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokNeq, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case "<=":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokLte, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokLte, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case ">=":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokGte, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokGte, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case "&&":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokAnd, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokAnd, Text: two, Span: sp, Offset: tokStart})
 				continue
 			case "||":
 				advance()
 				advance()
-				tokens = append(tokens, Token{Kind: TokOr, Text: two, Span: sp})
+				tokens = append(tokens, Token{Kind: TokOr, Text: two, Span: sp, Offset: tokStart})
 				continue
 			}
 		}
@@ -233,51 +237,51 @@ func Tokenize(src string) ([]Token, error) {
 		advance()
 		switch ch {
 		case ';':
-			tokens = append(tokens, Token{Kind: TokSemi, Text: ";", Span: sp})
+			tokens = append(tokens, Token{Kind: TokSemi, Text: ";", Span: sp, Offset: tokStart})
 		case '|':
-			tokens = append(tokens, Token{Kind: TokPipe, Text: "|", Span: sp})
+			tokens = append(tokens, Token{Kind: TokPipe, Text: "|", Span: sp, Offset: tokStart})
 		case '?':
-			tokens = append(tokens, Token{Kind: TokQuestion, Text: "?", Span: sp})
+			tokens = append(tokens, Token{Kind: TokQuestion, Text: "?", Span: sp, Offset: tokStart})
 		case '=':
-			tokens = append(tokens, Token{Kind: TokAssign, Text: "=", Span: sp})
+			tokens = append(tokens, Token{Kind: TokAssign, Text: "=", Span: sp, Offset: tokStart})
 		case '!':
-			tokens = append(tokens, Token{Kind: TokBang, Text: "!", Span: sp})
+			tokens = append(tokens, Token{Kind: TokBang, Text: "!", Span: sp, Offset: tokStart})
 		case '+':
-			tokens = append(tokens, Token{Kind: TokPlus, Text: "+", Span: sp})
+			tokens = append(tokens, Token{Kind: TokPlus, Text: "+", Span: sp, Offset: tokStart})
 		case '-':
-			tokens = append(tokens, Token{Kind: TokMinus, Text: "-", Span: sp})
+			tokens = append(tokens, Token{Kind: TokMinus, Text: "-", Span: sp, Offset: tokStart})
 		case '*':
-			tokens = append(tokens, Token{Kind: TokStar, Text: "*", Span: sp})
+			tokens = append(tokens, Token{Kind: TokStar, Text: "*", Span: sp, Offset: tokStart})
 		case '/':
-			tokens = append(tokens, Token{Kind: TokSlash, Text: "/", Span: sp})
+			tokens = append(tokens, Token{Kind: TokSlash, Text: "/", Span: sp, Offset: tokStart})
 		case '<':
-			tokens = append(tokens, Token{Kind: TokLt, Text: "<", Span: sp})
+			tokens = append(tokens, Token{Kind: TokLt, Text: "<", Span: sp, Offset: tokStart})
 		case '>':
-			tokens = append(tokens, Token{Kind: TokGt, Text: ">", Span: sp})
+			tokens = append(tokens, Token{Kind: TokGt, Text: ">", Span: sp, Offset: tokStart})
 		case '.':
-			tokens = append(tokens, Token{Kind: TokDot, Text: ".", Span: sp})
+			tokens = append(tokens, Token{Kind: TokDot, Text: ".", Span: sp, Offset: tokStart})
 		case ',':
-			tokens = append(tokens, Token{Kind: TokComma, Text: ",", Span: sp})
+			tokens = append(tokens, Token{Kind: TokComma, Text: ",", Span: sp, Offset: tokStart})
 		case ':':
-			tokens = append(tokens, Token{Kind: TokColon, Text: ":", Span: sp})
+			tokens = append(tokens, Token{Kind: TokColon, Text: ":", Span: sp, Offset: tokStart})
 		case '(':
-			tokens = append(tokens, Token{Kind: TokLParen, Text: "(", Span: sp})
+			tokens = append(tokens, Token{Kind: TokLParen, Text: "(", Span: sp, Offset: tokStart})
 		case ')':
-			tokens = append(tokens, Token{Kind: TokRParen, Text: ")", Span: sp})
+			tokens = append(tokens, Token{Kind: TokRParen, Text: ")", Span: sp, Offset: tokStart})
 		case '[':
-			tokens = append(tokens, Token{Kind: TokLBracket, Text: "[", Span: sp})
+			tokens = append(tokens, Token{Kind: TokLBracket, Text: "[", Span: sp, Offset: tokStart})
 		case ']':
-			tokens = append(tokens, Token{Kind: TokRBracket, Text: "]", Span: sp})
+			tokens = append(tokens, Token{Kind: TokRBracket, Text: "]", Span: sp, Offset: tokStart})
 		case '{':
-			tokens = append(tokens, Token{Kind: TokLBrace, Text: "{", Span: sp})
+			tokens = append(tokens, Token{Kind: TokLBrace, Text: "{", Span: sp, Offset: tokStart})
 		case '}':
-			tokens = append(tokens, Token{Kind: TokRBrace, Text: "}", Span: sp})
+			tokens = append(tokens, Token{Kind: TokRBrace, Text: "}", Span: sp, Offset: tokStart})
 		default:
 			return nil, fmt.Errorf("%s: unexpected character %q", sp, ch)
 		}
 	}
 
-	tokens = append(tokens, Token{Kind: TokEOF, Span: Span{Line: line, Col: col}})
+	tokens = append(tokens, Token{Kind: TokEOF, Span: Span{Line: line, Col: col}, Offset: n})
 	return tokens, nil
 }
 

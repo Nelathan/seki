@@ -545,3 +545,75 @@ emit(sliced)
 		t.Fatalf("unexpected list emits: %+v", resList.Emits)
 	}
 }
+
+func TestTier2NamedRecipes(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "x.txt"), []byte("a\nb\nc\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "y.txt"), []byte("one\n"), 0o644)
+
+	// Turn 1: define immutable recipe.
+	r1 := ev.EvalCellWithCwd(ctx, `
+host = local()
+fn file_stat(t, name) {
+  lines = t.read(name)
+  { file: name, n: (lines | count) }
+}
+`, dir)
+	if r1.Failure != nil {
+		t.Fatalf("defining fn failed: %s", r1.Failure.Format())
+	}
+	if len(r1.Receipts) != 2 || !strings.Contains(r1.Receipts[1], "file_stat: fn(t, name)") {
+		t.Fatalf("unexpected fn receipt: %v", r1.Receipts)
+	}
+	rec, ok := ev.Store.GetRecipe("file_stat")
+	if !ok || !strings.Contains(rec.Source, "fn file_stat(t, name)") {
+		t.Fatalf("expected verbatim Source stored on RecipeEntry, got: %+v", rec)
+	}
+
+	// Turn 2: call recipe directly and inside | map, and verify handles() lists it.
+	r2 := ev.EvalCellWithCwd(ctx, `
+files = host.ls(".") | where type == "file"
+stats = files | map f => file_stat(host, f.name) | sort n desc
+single = file_stat(host, "x.txt")
+emit(stats)
+emit(single)
+emit(handles())
+`, dir)
+	if r2.Failure != nil {
+		t.Fatalf("calling fn failed: %s", r2.Failure.Format())
+	}
+	if !strings.Contains(r2.Emits[0].Text, "x.txt") || !strings.Contains(r2.Emits[0].Text, "3") {
+		t.Fatalf("unexpected stats table: %q", r2.Emits[0].Text)
+	}
+	if !strings.Contains(r2.Emits[1].Text, "file: x.txt") || !strings.Contains(r2.Emits[1].Text, "n: 3") {
+		t.Fatalf("unexpected single record: %q", r2.Emits[1].Text)
+	}
+	if !strings.Contains(r2.Emits[2].Text, "file_stat") || !strings.Contains(r2.Emits[2].Text, "fn(t, name)") {
+		t.Fatalf("expected handles() to list recipe, got: %q", r2.Emits[2].Text)
+	}
+
+	// Preflight checks: immutability, arity, and bare recipe value rejection.
+	if r := ev.EvalCell(ctx, `fn file_stat(a) { a }`); r.Failure == nil || !strings.Contains(r.Failure.Error, "immutable") {
+		t.Fatalf("expected immutability error on fn redefinition, got: %+v", r.Failure)
+	}
+	if r := ev.EvalCell(ctx, `bad = file_stat(host)`); r.Failure == nil || !strings.Contains(r.Failure.Error, "expects 2 argument") {
+		t.Fatalf("expected arity error, got: %+v", r.Failure)
+	}
+	if r := ev.EvalCell(ctx, `ref = file_stat`); r.Failure == nil || !strings.Contains(r.Failure.Error, "cannot be used as a bare value") {
+		t.Fatalf("expected bare recipe value rejection, got: %+v", r.Failure)
+	}
+
+	// Effects committed inside a recipe propagate to FailureReceipt on mid-recipe failure.
+	rEff := ev.EvalCellWithCwd(ctx, `
+fn write_then_fail(t, p) {
+  w = t.write(p, "written")
+  t.read("/does/not/exist/recipe")
+}
+out = write_then_fail(host, "created.txt")
+`, dir)
+	if rEff.Failure == nil || len(rEff.Failure.EffectsCommitted) != 1 {
+		t.Fatalf("expected 1 committed effect from failing recipe, got: %+v", rEff.Failure)
+	}
+}

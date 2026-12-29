@@ -81,12 +81,15 @@ type CellResult struct {
 
 // Evaluator executes parsed cells against a SessionStore and Runner.
 type Evaluator struct {
-	Store      *store.SessionStore
-	Runner     *exec.Runner
-	currentCwd string
-	env        []map[string]val.Value
-	whereRow   map[string]val.Value // active row fields during shorthand `where`
+	Store       *store.SessionStore
+	Runner      *exec.Runner
+	currentCwd  string
+	env         []map[string]val.Value
+	whereRow    map[string]val.Value // active row fields during shorthand `where`
+	recipeDepth int
 }
+
+const maxRecipeDepth = 32
 
 func New(st *store.SessionStore, r *exec.Runner) *Evaluator {
 	return &Evaluator{Store: st, Runner: r}
@@ -148,7 +151,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 		return res
 	}
 
-	if err := preflight.Check(cell, ev.Store.MetaSnapshot()); err != nil {
+	if err := preflight.Check(cell, ev.Store.MetaSnapshot(), ev.Store.RecipeArities()); err != nil {
 		step := 1
 		if d, ok := err.(*preflight.Diagnostic); ok {
 			step = d.Step
@@ -175,6 +178,24 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 		}
 
 		start := time.Now()
+		if fnStmt, ok := stmt.(*lang.FnStmt); ok {
+			rec, err := ev.Store.DefineRecipe(fnStmt.Name, fnStmt.Params, fnStmt.Body, fnStmt.Source)
+			if err != nil {
+				res.Failure = &FailureReceipt{
+					Step:             step,
+					Error:            err.Error(),
+					SalvagedHandles:  salvaged,
+					EffectsCommitted: committedEffects,
+				}
+				ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
+				return res
+			}
+			sig := fmt.Sprintf("fn(%s)", strings.Join(rec.Params, ", "))
+			salvaged[rec.Name] = sig
+			res.Receipts = append(res.Receipts, fmt.Sprintf("%s: %s | exit=0 | %s | %s", rec.Name, sig, val.FormatDuration(time.Since(start)), val.EffectReadonly))
+			continue
+		}
+
 		var bindName string
 		var expr lang.Expr
 		switch s := stmt.(type) {
@@ -652,13 +673,21 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			return &val.StringVal{V: rendered}, nil, val.EffectReadonly, nil, effs, nil
 		case "handles":
 			list := ev.Store.ListHandles()
+			recipes := ev.Store.ListRecipes()
 			cols := []string{"name", "summary", "effect"}
-			rows := make([]map[string]val.Value, 0, len(list))
+			rows := make([]map[string]val.Value, 0, len(list)+len(recipes))
 			for _, h := range list {
 				rows = append(rows, map[string]val.Value{
 					"name":    &val.StringVal{V: h.Name},
 					"summary": &val.StringVal{V: h.Value.Summary()},
 					"effect":  &val.StringVal{V: string(h.Effect)},
+				})
+			}
+			for _, r := range recipes {
+				rows = append(rows, map[string]val.Value{
+					"name":    &val.StringVal{V: r.Name},
+					"summary": &val.StringVal{V: fmt.Sprintf("fn(%s)", strings.Join(r.Params, ", "))},
+					"effect":  &val.StringVal{V: string(val.EffectReadonly)},
 				})
 			}
 			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
@@ -678,6 +707,15 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			}
 			return &val.TableVal{Columns: cols, Rows: rows}, nil, val.EffectReadonly, nil, effs, nil
 		default:
+			if recipe, ok := ev.Store.GetRecipe(id.Name); ok {
+				if len(kw) > 0 {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("recipe %q takes positional arguments only", id.Name)
+				}
+				if len(pos) != len(recipe.Params) {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("recipe %q expects %d argument(s), got %d", id.Name, len(recipe.Params), len(pos))
+				}
+				return ev.evalRecipe(ctx, turn, step, recipe, pos, effs)
+			}
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("unknown function %q", id.Name)
 		}
 	}
@@ -732,6 +770,53 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 	}
 
 	return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("expression is not callable")
+}
+
+func (ev *Evaluator) evalRecipe(ctx context.Context, turn, step int, recipe *store.RecipeEntry, args []val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+	if ev.recipeDepth >= maxRecipeDepth {
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("recipe %q exceeded max call depth (%d)", recipe.Name, maxRecipeDepth)
+	}
+	frame := make(map[string]val.Value, len(recipe.Params)+len(recipe.Body))
+	for i, p := range recipe.Params {
+		frame[p] = args[i]
+	}
+	ev.recipeDepth++
+	ev.pushEnv(frame)
+	defer func() {
+		ev.popEnv()
+		ev.recipeDepth--
+	}()
+
+	var lastVal val.Value = &val.NoneVal{}
+	var lastExit *val.ExitVal
+	efClass := val.EffectReadonly
+
+	for _, bs := range recipe.Body {
+		var bindName string
+		var expr lang.Expr
+		switch s := bs.(type) {
+		case *lang.AssignStmt:
+			bindName = s.Name
+			expr = s.Expr
+		case *lang.ExprStmt:
+			expr = s.Expr
+		}
+		v, ex, ec, _, stepEffs, err := ev.evalExpr(ctx, turn, step, expr)
+		effs = append(effs, stepEffs...)
+		efClass = maxEffect(efClass, ec)
+		if err != nil {
+			return v, ex, efClass, nil, effs, err
+		}
+		if bindName != "" {
+			if _, exists := frame[bindName]; exists {
+				return nil, nil, efClass, nil, effs, fmt.Errorf("local %q in fn %s is immutable and already bound", bindName, recipe.Name)
+			}
+			frame[bindName] = v
+		}
+		lastVal = v
+		lastExit = ex
+	}
+	return lastVal, lastExit, efClass, nil, effs, nil
 }
 
 func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, target *val.TargetVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {

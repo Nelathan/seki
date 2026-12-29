@@ -40,6 +40,19 @@ type ExprStmt struct {
 func (s *ExprStmt) stmtNode() {}
 func (s *ExprStmt) Pos() Span { return s.Span }
 
+// FnStmt defines an immutable named L2 recipe (`fn name(p1, p2) { ... }`).
+// Recipes are stored by source/AST in the session store (not as closures).
+type FnStmt struct {
+	Span   Span
+	Name   string
+	Params []string
+	Body   []Stmt
+	Source string
+}
+
+func (s *FnStmt) stmtNode() {}
+func (s *FnStmt) Pos() Span { return s.Span }
+
 // Expr is a value-producing expression.
 type Expr interface {
 	exprNode()

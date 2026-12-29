@@ -6,6 +6,7 @@ import (
 )
 
 type parser struct {
+	src    string
 	tokens []Token
 	pos    int
 }
@@ -15,7 +16,7 @@ func ParseCell(src string) (*Cell, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{tokens: tokens}
+	p := &parser{src: src, tokens: tokens}
 	cell := &Cell{}
 	p.skipSep()
 	for p.peek().Kind != TokEOF {
@@ -72,6 +73,11 @@ func (p *parser) skipNewlines() {
 func (p *parser) parseStmt() (Stmt, error) {
 	sp := p.peek().Span
 
+	// Named L2 recipe definition: `fn name(p1, p2) { ... }`
+	if p.peek().Kind == TokIdent && p.peek().Text == "fn" && p.peekAt(1).Kind == TokIdent && p.peekAt(2).Kind == TokLParen {
+		return p.parseFnStmt()
+	}
+
 	// Optional `let` keyword alias for agent DX (`let h1 = ...`).
 	if p.peek().Kind == TokIdent && p.peek().Text == "let" && p.peekAt(1).Kind == TokIdent && p.peekAt(2).Kind == TokAssign {
 		p.next() // consume `let`
@@ -92,6 +98,78 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return nil, err
 	}
 	return &ExprStmt{Span: sp, Expr: expr}, nil
+}
+
+func (p *parser) parseFnStmt() (*FnStmt, error) {
+	fnTok := p.next() // consume `fn`
+	nameTok := p.next()
+	p.next() // consume '('
+	p.skipNewlines()
+	var params []string
+	seen := make(map[string]bool)
+	for p.peek().Kind != TokRParen {
+		if p.peek().Kind == TokEOF {
+			return nil, fmt.Errorf("%s: unclosed '(' in fn %s parameter list", fnTok.Span, nameTok.Text)
+		}
+		ptok := p.peek()
+		if ptok.Kind != TokIdent {
+			return nil, fmt.Errorf("%s: expected parameter name in fn %s, got %q", ptok.Span, nameTok.Text, ptok.Text)
+		}
+		if seen[ptok.Text] {
+			return nil, fmt.Errorf("%s: duplicate parameter %q in fn %s", ptok.Span, ptok.Text, nameTok.Text)
+		}
+		seen[ptok.Text] = true
+		params = append(params, ptok.Text)
+		p.next()
+		p.skipNewlines()
+		if p.peek().Kind == TokComma {
+			p.next()
+			p.skipNewlines()
+		} else if p.peek().Kind != TokRParen {
+			return nil, fmt.Errorf("%s: expected ',' or ')' in fn %s parameter list, got %q", p.peek().Span, nameTok.Text, p.peek().Text)
+		}
+	}
+	p.next() // consume ')'
+	p.skipNewlines()
+	if p.peek().Kind != TokLBrace {
+		return nil, fmt.Errorf("%s: expected '{' to start fn %s body, got %q", p.peek().Span, nameTok.Text, p.peek().Text)
+	}
+	p.next() // consume '{'
+	p.skipSep()
+	var body []Stmt
+	for p.peek().Kind != TokRBrace {
+		if p.peek().Kind == TokEOF {
+			return nil, fmt.Errorf("%s: unclosed '{' in fn %s body; add '}'", fnTok.Span, nameTok.Text)
+		}
+		stmt, err := p.parseStmt()
+		if err != nil {
+			return nil, err
+		}
+		if _, isNestedFn := stmt.(*FnStmt); isNestedFn {
+			return nil, fmt.Errorf("%s: nested fn definitions are not allowed; define recipes at top level", stmt.Pos())
+		}
+		body = append(body, stmt)
+		if p.peek().Kind == TokNewline || p.peek().Kind == TokSemi {
+			p.skipSep()
+		} else if p.peek().Kind != TokRBrace {
+			return nil, fmt.Errorf("%s: unexpected token %q in fn %s body; separate statements with newline or ';'", p.peek().Span, p.peek().Text, nameTok.Text)
+		}
+	}
+	endTok := p.next() // consume '}'
+	if len(body) == 0 {
+		return nil, fmt.Errorf("%s: fn %s body cannot be empty", fnTok.Span, nameTok.Text)
+	}
+	src := ""
+	if fnTok.Offset >= 0 && endTok.Offset+len(endTok.Text) <= len(p.src) {
+		src = p.src[fnTok.Offset : endTok.Offset+len(endTok.Text)]
+	}
+	return &FnStmt{
+		Span:   fnTok.Span,
+		Name:   nameTok.Text,
+		Params: params,
+		Body:   body,
+		Source: src,
+	}, nil
 }
 
 func (p *parser) parseExpr() (Expr, error) {
