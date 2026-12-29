@@ -84,10 +84,48 @@ type Evaluator struct {
 	Store      *store.SessionStore
 	Runner     *exec.Runner
 	currentCwd string
+	env        []map[string]val.Value
+	whereRow   map[string]val.Value // active row fields during shorthand `where`
 }
 
 func New(st *store.SessionStore, r *exec.Runner) *Evaluator {
 	return &Evaluator{Store: st, Runner: r}
+}
+
+func (ev *Evaluator) pushEnv(frame map[string]val.Value) {
+	ev.env = append(ev.env, frame)
+}
+
+func (ev *Evaluator) popEnv() {
+	if len(ev.env) > 0 {
+		ev.env = ev.env[:len(ev.env)-1]
+	}
+}
+
+func (ev *Evaluator) lookupIdent(name string) (val.Value, bool) {
+	for i := len(ev.env) - 1; i >= 0; i-- {
+		if v, ok := ev.env[i][name]; ok {
+			return v, true
+		}
+	}
+	if ev.whereRow != nil {
+		if v, ok := ev.whereRow[name]; ok {
+			if v == nil {
+				return &val.NoneVal{}, true
+			}
+			return v, true
+		}
+		// Inside shorthand `where`, missing table columns evaluate to None
+		// unless bound as an outer L2 handle.
+		if entry, ok := ev.Store.Get(name); ok {
+			return entry.Value, true
+		}
+		return &val.NoneVal{}, true
+	}
+	if entry, ok := ev.Store.Get(name); ok {
+		return entry.Value, true
+	}
+	return nil, false
 }
 
 // EvalCell parses, preflight-checks, and runs a cell with roll-forward salvage.
@@ -353,11 +391,11 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 		}
 		return val.NewRecord(order, fields), nil, val.EffectReadonly, nil, effs, nil
 	case *lang.IdentExpr:
-		entry, ok := ev.Store.Get(e.Name)
+		v, ok := ev.lookupIdent(e.Name)
 		if !ok {
 			return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("unbound handle %q", e.Name)
 		}
-		return entry.Value, nil, val.EffectReadonly, nil, nil, nil
+		return v, nil, val.EffectReadonly, nil, nil, nil
 	case *lang.FieldExpr:
 		obj, _, _, _, effs, err := ev.evalExpr(ctx, turn, step, e.Object)
 		if err != nil {
@@ -463,6 +501,28 @@ func (ev *Evaluator) evalExpr(ctx context.Context, turn, step int, expr lang.Exp
 		}
 		sliced, err := sliceValue(obj, startPtr, endPtr)
 		return sliced, nil, val.EffectReadonly, nil, effs, err
+	case *lang.BinaryExpr:
+		return ev.evalBinary(ctx, turn, step, e)
+	case *lang.UnaryExpr:
+		v, _, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, e.Expr)
+		if err != nil {
+			return nil, nil, efClass, nil, effs, err
+		}
+		switch e.Op {
+		case "!":
+			return &val.BoolVal{V: !isTruthy(v)}, nil, efClass, nil, effs, nil
+		case "-":
+			switch x := v.(type) {
+			case *val.IntVal:
+				return &val.IntVal{V: -x.V}, nil, efClass, nil, effs, nil
+			case *val.FloatVal:
+				return &val.FloatVal{V: -x.V}, nil, efClass, nil, effs, nil
+			default:
+				return nil, nil, efClass, nil, effs, fmt.Errorf("cannot negate %s", v.Kind())
+			}
+		default:
+			return nil, nil, efClass, nil, effs, fmt.Errorf("unsupported unary operator %q", e.Op)
+		}
 	case *lang.FallbackExpr:
 		v, ex, efClass, em, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
 		if err == nil {
@@ -960,6 +1020,146 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 	}
 }
 
+func (ev *Evaluator) evalBinary(ctx context.Context, turn, step int, e *lang.BinaryExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
+	if e.Op == "&&" || e.Op == "||" {
+		lv, _, lClass, _, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
+		if err != nil {
+			return nil, nil, lClass, nil, effs, err
+		}
+		lt := isTruthy(lv)
+		if e.Op == "&&" && !lt {
+			return &val.BoolVal{V: false}, nil, lClass, nil, effs, nil
+		}
+		if e.Op == "||" && lt {
+			return &val.BoolVal{V: true}, nil, lClass, nil, effs, nil
+		}
+		rv, _, rClass, _, eff2, err := ev.evalExpr(ctx, turn, step, e.Right)
+		effs = append(effs, eff2...)
+		ef := maxEffect(lClass, rClass)
+		if err != nil {
+			return nil, nil, ef, nil, effs, err
+		}
+		return &val.BoolVal{V: isTruthy(rv)}, nil, ef, nil, effs, nil
+	}
+
+	lv, _, lClass, _, effs, err := ev.evalExpr(ctx, turn, step, e.Left)
+	if err != nil {
+		return nil, nil, lClass, nil, effs, err
+	}
+	rv, _, rClass, _, eff2, err := ev.evalExpr(ctx, turn, step, e.Right)
+	effs = append(effs, eff2...)
+	ef := maxEffect(lClass, rClass)
+	if err != nil {
+		return nil, nil, ef, nil, effs, err
+	}
+
+	switch e.Op {
+	case "+":
+		if _, isStrL := lv.(*val.StringVal); isStrL {
+			return &val.StringVal{V: val.ScalarString(lv) + val.ScalarString(rv)}, nil, ef, nil, effs, nil
+		}
+		if _, isStrR := rv.(*val.StringVal); isStrR {
+			return &val.StringVal{V: val.ScalarString(lv) + val.ScalarString(rv)}, nil, ef, nil, effs, nil
+		}
+		if li, ok1 := lv.(*val.IntVal); ok1 {
+			if ri, ok2 := rv.(*val.IntVal); ok2 {
+				return &val.IntVal{V: li.V + ri.V}, nil, ef, nil, effs, nil
+			}
+		}
+		lf, ok1 := toFloat(lv)
+		rf, ok2 := toFloat(rv)
+		if ok1 && ok2 {
+			return &val.FloatVal{V: lf + rf}, nil, ef, nil, effs, nil
+		}
+		return nil, nil, ef, nil, effs, fmt.Errorf("cannot add %s and %s", lv.Kind(), rv.Kind())
+	case "-", "*", "/":
+		if li, ok1 := lv.(*val.IntVal); ok1 {
+			if ri, ok2 := rv.(*val.IntVal); ok2 {
+				switch e.Op {
+				case "-":
+					return &val.IntVal{V: li.V - ri.V}, nil, ef, nil, effs, nil
+				case "*":
+					return &val.IntVal{V: li.V * ri.V}, nil, ef, nil, effs, nil
+				case "/":
+					if ri.V == 0 {
+						return nil, nil, ef, nil, effs, fmt.Errorf("division by zero")
+					}
+					return &val.IntVal{V: li.V / ri.V}, nil, ef, nil, effs, nil
+				}
+			}
+		}
+		lf, ok1 := toFloat(lv)
+		rf, ok2 := toFloat(rv)
+		if !ok1 || !ok2 {
+			return nil, nil, ef, nil, effs, fmt.Errorf("cannot apply %q to %s and %s", e.Op, lv.Kind(), rv.Kind())
+		}
+		switch e.Op {
+		case "-":
+			return &val.FloatVal{V: lf - rf}, nil, ef, nil, effs, nil
+		case "*":
+			return &val.FloatVal{V: lf * rf}, nil, ef, nil, effs, nil
+		case "/":
+			if rf == 0 {
+				return nil, nil, ef, nil, effs, fmt.Errorf("division by zero")
+			}
+			return &val.FloatVal{V: lf / rf}, nil, ef, nil, effs, nil
+		}
+	default:
+		ok, err := matchPredicate(lv, e.Op, rv)
+		if err != nil {
+			return nil, nil, ef, nil, effs, err
+		}
+		return &val.BoolVal{V: ok}, nil, ef, nil, effs, nil
+	}
+	return nil, nil, ef, nil, effs, fmt.Errorf("unsupported binary operator %q", e.Op)
+}
+
+func isTruthy(v val.Value) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *val.BoolVal:
+		return x.V
+	case *val.NoneVal:
+		return false
+	case *val.IntVal:
+		return x.V != 0
+	case *val.FloatVal:
+		return x.V != 0
+	case *val.StringVal:
+		return x.V != ""
+	case *val.LinesVal:
+		return len(x.Lines) > 0
+	case *val.TableVal:
+		return len(x.Rows) > 0
+	case *val.ListVal:
+		return len(x.Items) > 0
+	default:
+		return true
+	}
+}
+
+func maxEffect(a, b val.EffectClass) val.EffectClass {
+	rank := func(c val.EffectClass) int {
+		switch c {
+		case val.EffectIrreversible:
+			return 3
+		case val.EffectCompensable:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	if a == "" {
+		return val.EffectReadonly
+	}
+	return a
+}
+
 func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.PipeExpr) (val.Value, *val.ExitVal, val.EffectClass, *EmitOutput, []store.EffectEntry, error) {
 	cur, ex, efClass, _, effs, err := ev.evalExpr(ctx, turn, step, pipe.Input)
 	if err != nil {
@@ -967,8 +1167,12 @@ func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.Pi
 	}
 
 	for _, st := range pipe.Stages {
+		var stageEffClass val.EffectClass
+		var stageEffs []store.EffectEntry
 		var stageErr error
-		cur, stageErr = ev.applyPipeStage(ctx, turn, step, cur, st)
+		cur, stageEffClass, stageEffs, stageErr = ev.applyPipeStage(ctx, turn, step, cur, st)
+		effs = append(effs, stageEffs...)
+		efClass = maxEffect(efClass, stageEffClass)
 		if stageErr != nil {
 			return nil, ex, efClass, nil, effs, stageErr
 		}
@@ -976,34 +1180,39 @@ func (ev *Evaluator) evalPipe(ctx context.Context, turn, step int, pipe *lang.Pi
 	return cur, ex, efClass, nil, effs, nil
 }
 
-func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input val.Value, st lang.PipeStage) (val.Value, error) {
+func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input val.Value, st lang.PipeStage) (val.Value, val.EffectClass, []store.EffectEntry, error) {
 	switch st.Verb {
 	case "tail":
 		n := 10
 		if len(st.Args) == 1 {
 			v, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
 			if err != nil {
-				return nil, err
+				return nil, val.EffectReadonly, nil, err
 			}
 			iv, ok := v.(*val.IntVal)
 			if !ok {
-				return nil, fmt.Errorf("tail expects Int, got %s", v.Kind())
+				return nil, val.EffectReadonly, nil, fmt.Errorf("tail expects Int, got %s", v.Kind())
 			}
 			n = int(iv.V)
 		}
 		switch x := input.(type) {
 		case *val.LinesVal:
 			if n >= len(x.Lines) {
-				return x, nil
+				return x, val.EffectReadonly, nil, nil
 			}
-			return val.NewLinesFromSlice(x.Lines[len(x.Lines)-n:]), nil
+			return val.NewLinesFromSlice(x.Lines[len(x.Lines)-n:]), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			if n >= len(x.Rows) {
-				return x, nil
+				return x, val.EffectReadonly, nil, nil
 			}
-			return &val.TableVal{Columns: x.Columns, Rows: x.Rows[len(x.Rows)-n:]}, nil
+			return &val.TableVal{Columns: x.Columns, Rows: x.Rows[len(x.Rows)-n:]}, val.EffectReadonly, nil, nil
+		case *val.ListVal:
+			if n >= len(x.Items) {
+				return x, val.EffectReadonly, nil, nil
+			}
+			return &val.ListVal{Items: x.Items[len(x.Items)-n:]}, val.EffectReadonly, nil, nil
 		default:
-			return nil, fmt.Errorf("tail expects Lines or Table, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("tail expects Lines, Table, or List, got %s", input.Kind())
 		}
 
 	case "head":
@@ -1011,52 +1220,57 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		if len(st.Args) == 1 {
 			v, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
 			if err != nil {
-				return nil, err
+				return nil, val.EffectReadonly, nil, err
 			}
 			iv, ok := v.(*val.IntVal)
 			if !ok {
-				return nil, fmt.Errorf("head expects Int, got %s", v.Kind())
+				return nil, val.EffectReadonly, nil, fmt.Errorf("head expects Int, got %s", v.Kind())
 			}
 			n = int(iv.V)
 		}
 		switch x := input.(type) {
 		case *val.LinesVal:
 			if n >= len(x.Lines) {
-				return x, nil
+				return x, val.EffectReadonly, nil, nil
 			}
-			return val.NewLinesFromSlice(x.Lines[:n]), nil
+			return val.NewLinesFromSlice(x.Lines[:n]), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			if n >= len(x.Rows) {
-				return x, nil
+				return x, val.EffectReadonly, nil, nil
 			}
-			return &val.TableVal{Columns: x.Columns, Rows: x.Rows[:n]}, nil
+			return &val.TableVal{Columns: x.Columns, Rows: x.Rows[:n]}, val.EffectReadonly, nil, nil
+		case *val.ListVal:
+			if n >= len(x.Items) {
+				return x, val.EffectReadonly, nil, nil
+			}
+			return &val.ListVal{Items: x.Items[:n]}, val.EffectReadonly, nil, nil
 		default:
-			return nil, fmt.Errorf("head expects Lines or Table, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("head expects Lines, Table, or List, got %s", input.Kind())
 		}
 
 	case "count":
 		switch x := input.(type) {
 		case *val.LinesVal:
-			return &val.IntVal{V: int64(len(x.Lines))}, nil
+			return &val.IntVal{V: int64(len(x.Lines))}, val.EffectReadonly, nil, nil
 		case *val.TableVal:
-			return &val.IntVal{V: int64(len(x.Rows))}, nil
+			return &val.IntVal{V: int64(len(x.Rows))}, val.EffectReadonly, nil, nil
 		case *val.ListVal:
-			return &val.IntVal{V: int64(len(x.Items))}, nil
+			return &val.IntVal{V: int64(len(x.Items))}, val.EffectReadonly, nil, nil
 		default:
-			return nil, fmt.Errorf("count expects Lines, Table, or List, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("count expects Lines, Table, or List, got %s", input.Kind())
 		}
 
 	case "grep":
 		v, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
 		if err != nil {
-			return nil, err
+			return nil, val.EffectReadonly, nil, err
 		}
 		numbered := false
 		before, after := 0, 0
 		for _, a := range st.Args[1:] {
 			av, _, _, _, _, err := ev.evalExpr(ctx, turn, step, a.Value)
 			if err != nil {
-				return nil, err
+				return nil, val.EffectReadonly, nil, err
 			}
 			switch a.Name {
 			case "numbered":
@@ -1081,7 +1295,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		pat := val.ScalarString(v)
 		re, err := regexp.Compile(pat)
 		if err != nil {
-			return nil, fmt.Errorf("grep invalid regex %q: %v", pat, err)
+			return nil, val.EffectReadonly, nil, fmt.Errorf("grep invalid regex %q: %v", pat, err)
 		}
 		lines, ok := input.(*val.LinesVal)
 		if !ok {
@@ -1098,7 +1312,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 					}
 				}
 			}
-			return val.NewLinesFromSlice(out), nil
+			return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
 		}
 		// Context-aware grep: merge overlapping [m-before, m+after] ranges.
 		type span struct{ lo, hi int }
@@ -1135,32 +1349,33 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 				}
 			}
 		}
-		return val.NewLinesFromSlice(out), nil
+		return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
 
 	case "slice":
 		sv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
 		if err != nil {
-			return nil, err
+			return nil, val.EffectReadonly, nil, err
 		}
 		siv, ok := sv.(*val.IntVal)
 		if !ok {
-			return nil, fmt.Errorf("slice start expects Int, got %s", sv.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("slice start expects Int, got %s", sv.Kind())
 		}
 		s := int(siv.V)
 		var endPtr *int
 		if len(st.Args) >= 2 {
 			evv, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[1].Value)
 			if err != nil {
-				return nil, err
+				return nil, val.EffectReadonly, nil, err
 			}
 			eiv, ok := evv.(*val.IntVal)
 			if !ok {
-				return nil, fmt.Errorf("slice end expects Int, got %s", evv.Kind())
+				return nil, val.EffectReadonly, nil, fmt.Errorf("slice end expects Int, got %s", evv.Kind())
 			}
 			en := int(eiv.V)
 			endPtr = &en
 		}
-		return sliceValue(input, &s, endPtr)
+		v, err := sliceValue(input, &s, endPtr)
+		return v, val.EffectReadonly, nil, err
 
 	case "nl":
 		lines, ok := input.(*val.LinesVal)
@@ -1171,58 +1386,25 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		for i, l := range lines.Lines {
 			out[i] = fmt.Sprintf("%d: %s", i+1, l)
 		}
-		return val.NewLinesFromSlice(out), nil
+		return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
 
 	case "where":
-		pred, ok := st.Args[0].Value.(*lang.BinaryExpr)
+		if lam, ok := st.Args[0].Value.(*lang.LambdaExpr); ok {
+			return ev.applyWhereLambda(ctx, turn, step, input, lam)
+		}
+		return ev.applyWhereShorthand(ctx, turn, step, input, st.Args[0].Value)
+
+	case "map", "each":
+		lam, ok := st.Args[0].Value.(*lang.LambdaExpr)
 		if !ok {
-			return nil, fmt.Errorf("where expects a comparison like `line contains \"OOM\"` or `size > 100`")
+			return nil, val.EffectReadonly, nil, fmt.Errorf("%s expects an inline lambda `x => expr`", st.Verb)
 		}
-		fieldIdent, ok := pred.Left.(*lang.IdentExpr)
-		if !ok {
-			return nil, fmt.Errorf("where left-hand side must be a field name (e.g. `line` or column name)")
-		}
-		rhs, _, _, _, _, err := ev.evalExpr(ctx, turn, step, pred.Right)
-		if err != nil {
-			return nil, err
-		}
-		switch x := input.(type) {
-		case *val.LinesVal:
-			var out []string
-			for _, l := range x.Lines {
-				ok, err := matchPredicate(&val.StringVal{V: l}, pred.Op, rhs)
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					out = append(out, l)
-				}
-			}
-			return val.NewLinesFromSlice(out), nil
-		case *val.TableVal:
-			var rows []map[string]val.Value
-			for _, row := range x.Rows {
-				lhs := row[fieldIdent.Name]
-				if lhs == nil {
-					lhs = &val.NoneVal{}
-				}
-				ok, err := matchPredicate(lhs, pred.Op, rhs)
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					rows = append(rows, row)
-				}
-			}
-			return &val.TableVal{Columns: x.Columns, Rows: rows}, nil
-		default:
-			return nil, fmt.Errorf("where expects Lines or Table, got %s", input.Kind())
-		}
+		return ev.applyMapEach(ctx, turn, step, input, lam)
 
 	case "select":
 		tbl, ok := input.(*val.TableVal)
 		if !ok {
-			return nil, fmt.Errorf("select expects Table, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("select expects Table, got %s", input.Kind())
 		}
 		cols := make([]string, 0, len(st.Args))
 		for _, a := range st.Args {
@@ -1232,7 +1414,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			case *lang.StringLit:
 				cols = append(cols, x.Value)
 			default:
-				return nil, fmt.Errorf("select expects column names")
+				return nil, val.EffectReadonly, nil, fmt.Errorf("select expects column names")
 			}
 		}
 		rows := make([]map[string]val.Value, 0, len(tbl.Rows))
@@ -1243,7 +1425,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			}
 			rows = append(rows, nr)
 		}
-		return &val.TableVal{Columns: cols, Rows: rows}, nil
+		return &val.TableVal{Columns: cols, Rows: rows}, val.EffectReadonly, nil, nil
 
 	case "sort":
 		desc := false
@@ -1268,7 +1450,7 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 				}
 				return cp[i] < cp[j]
 			})
-			return val.NewLinesFromSlice(cp), nil
+			return val.NewLinesFromSlice(cp), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			if col == "" && len(x.Columns) > 0 {
 				col = x.Columns[0]
@@ -1281,18 +1463,28 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 				}
 				return cmp < 0
 			})
-			return &val.TableVal{Columns: x.Columns, Rows: cp}, nil
+			return &val.TableVal{Columns: x.Columns, Rows: cp}, val.EffectReadonly, nil, nil
+		case *val.ListVal:
+			cp := append([]val.Value(nil), x.Items...)
+			sort.SliceStable(cp, func(i, j int) bool {
+				cmp := compareValues(cp[i], cp[j])
+				if desc {
+					return cmp > 0
+				}
+				return cmp < 0
+			})
+			return &val.ListVal{Items: cp}, val.EffectReadonly, nil, nil
 		default:
-			return nil, fmt.Errorf("sort expects Lines or Table, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("sort expects Lines, Table, or List, got %s", input.Kind())
 		}
 
 	case "json":
 		raw := input.Project()
 		jv, err := val.NewJson(raw)
 		if err != nil {
-			return nil, fmt.Errorf("json parse failed: %v", err)
+			return nil, val.EffectReadonly, nil, fmt.Errorf("json parse failed: %v", err)
 		}
-		return val.FromJSONValue(jv.Parsed), nil
+		return val.FromJSONValue(jv.Parsed), val.EffectReadonly, nil, nil
 
 	case "jsonl":
 		lines, ok := input.(*val.LinesVal)
@@ -1307,29 +1499,48 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			}
 			var item any
 			if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
-				return nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
+				return nil, val.EffectReadonly, nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
 			}
 			parsed = append(parsed, item)
 		}
-		return val.FromJSONValue(parsed), nil
+		return val.FromJSONValue(parsed), val.EffectReadonly, nil, nil
 
 	case "lines":
-		return val.NewLines(string(input.Project())), nil
+		if lv, ok := input.(*val.ListVal); ok {
+			out := make([]string, len(lv.Items))
+			for i, it := range lv.Items {
+				out[i] = val.ScalarString(it)
+			}
+			return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
+		}
+		return val.NewLines(string(input.Project())), val.EffectReadonly, nil, nil
 
 	case "unique":
-		lines, ok := input.(*val.LinesVal)
-		if !ok {
-			return nil, fmt.Errorf("unique expects Lines, got %s", input.Kind())
-		}
-		seen := make(map[string]struct{}, len(lines.Lines))
-		var out []string
-		for _, l := range lines.Lines {
-			if _, ok := seen[l]; !ok {
-				seen[l] = struct{}{}
-				out = append(out, l)
+		switch x := input.(type) {
+		case *val.LinesVal:
+			seen := make(map[string]struct{}, len(x.Lines))
+			var out []string
+			for _, l := range x.Lines {
+				if _, ok := seen[l]; !ok {
+					seen[l] = struct{}{}
+					out = append(out, l)
+				}
 			}
+			return val.NewLinesFromSlice(out), val.EffectReadonly, nil, nil
+		case *val.ListVal:
+			seen := make(map[string]struct{}, len(x.Items))
+			var out []val.Value
+			for _, it := range x.Items {
+				k := val.ScalarString(it)
+				if _, ok := seen[k]; !ok {
+					seen[k] = struct{}{}
+					out = append(out, it)
+				}
+			}
+			return &val.ListVal{Items: out}, val.EffectReadonly, nil, nil
+		default:
+			return nil, val.EffectReadonly, nil, fmt.Errorf("unique expects Lines or List, got %s", input.Kind())
 		}
-		return val.NewLinesFromSlice(out), nil
 
 	case "reverse":
 		switch x := input.(type) {
@@ -1338,20 +1549,186 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			for i := range x.Lines {
 				cp[i] = x.Lines[len(x.Lines)-1-i]
 			}
-			return val.NewLinesFromSlice(cp), nil
+			return val.NewLinesFromSlice(cp), val.EffectReadonly, nil, nil
 		case *val.TableVal:
 			cp := make([]map[string]val.Value, len(x.Rows))
 			for i := range x.Rows {
 				cp[i] = x.Rows[len(x.Rows)-1-i]
 			}
-			return &val.TableVal{Columns: x.Columns, Rows: cp}, nil
+			return &val.TableVal{Columns: x.Columns, Rows: cp}, val.EffectReadonly, nil, nil
+		case *val.ListVal:
+			cp := make([]val.Value, len(x.Items))
+			for i := range x.Items {
+				cp[i] = x.Items[len(x.Items)-1-i]
+			}
+			return &val.ListVal{Items: cp}, val.EffectReadonly, nil, nil
 		default:
-			return nil, fmt.Errorf("reverse expects Lines or Table, got %s", input.Kind())
+			return nil, val.EffectReadonly, nil, fmt.Errorf("reverse expects Lines, Table, or List, got %s", input.Kind())
 		}
 
 	default:
-		return nil, fmt.Errorf("unknown pipeline verb %q", st.Verb)
+		return nil, val.EffectReadonly, nil, fmt.Errorf("unknown pipeline verb %q", st.Verb)
 	}
+}
+
+func (ev *Evaluator) applyWhereShorthand(ctx context.Context, turn, step int, input val.Value, pred lang.Expr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+	prevRow := ev.whereRow
+	defer func() { ev.whereRow = prevRow }()
+
+	var effs []store.EffectEntry
+	efClass := val.EffectReadonly
+	switch x := input.(type) {
+	case *val.LinesVal:
+		var out []string
+		for _, l := range x.Lines {
+			ev.whereRow = map[string]val.Value{"line": &val.StringVal{V: l}}
+			v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, pred)
+			effs = append(effs, ef...)
+			efClass = maxEffect(efClass, ec)
+			if err != nil {
+				return nil, efClass, effs, err
+			}
+			if isTruthy(v) {
+				out = append(out, l)
+			}
+		}
+		return val.NewLinesFromSlice(out), efClass, effs, nil
+	case *val.TableVal:
+		var rows []map[string]val.Value
+		for _, row := range x.Rows {
+			ev.whereRow = row
+			v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, pred)
+			effs = append(effs, ef...)
+			efClass = maxEffect(efClass, ec)
+			if err != nil {
+				return nil, efClass, effs, err
+			}
+			if isTruthy(v) {
+				rows = append(rows, row)
+			}
+		}
+		return &val.TableVal{Columns: x.Columns, Rows: rows}, efClass, effs, nil
+	default:
+		return nil, val.EffectReadonly, nil, fmt.Errorf("where shorthand expects Lines or Table (for List use `| where x => ...`), got %s", input.Kind())
+	}
+}
+
+func (ev *Evaluator) applyWhereLambda(ctx context.Context, turn, step int, input val.Value, lam *lang.LambdaExpr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+	var effs []store.EffectEntry
+	efClass := val.EffectReadonly
+	evalItem := func(item val.Value) (bool, error) {
+		ev.pushEnv(map[string]val.Value{lam.Param: item})
+		v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, lam.Body)
+		ev.popEnv()
+		effs = append(effs, ef...)
+		efClass = maxEffect(efClass, ec)
+		if err != nil {
+			return false, err
+		}
+		return isTruthy(v), nil
+	}
+
+	switch x := input.(type) {
+	case *val.LinesVal:
+		var out []string
+		for _, l := range x.Lines {
+			ok, err := evalItem(&val.StringVal{V: l})
+			if err != nil {
+				return nil, efClass, effs, err
+			}
+			if ok {
+				out = append(out, l)
+			}
+		}
+		return val.NewLinesFromSlice(out), efClass, effs, nil
+	case *val.TableVal:
+		var rows []map[string]val.Value
+		for _, row := range x.Rows {
+			ok, err := evalItem(val.NewRecord(x.Columns, row))
+			if err != nil {
+				return nil, efClass, effs, err
+			}
+			if ok {
+				rows = append(rows, row)
+			}
+		}
+		return &val.TableVal{Columns: x.Columns, Rows: rows}, efClass, effs, nil
+	case *val.ListVal:
+		var items []val.Value
+		for _, it := range x.Items {
+			ok, err := evalItem(it)
+			if err != nil {
+				return nil, efClass, effs, err
+			}
+			if ok {
+				items = append(items, it)
+			}
+		}
+		return &val.ListVal{Items: items}, efClass, effs, nil
+	default:
+		return nil, val.EffectReadonly, nil, fmt.Errorf("where expects Lines, Table, or List, got %s", input.Kind())
+	}
+}
+
+func (ev *Evaluator) applyMapEach(ctx context.Context, turn, step int, input val.Value, lam *lang.LambdaExpr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+	var items []val.Value
+	switch x := input.(type) {
+	case *val.LinesVal:
+		items = make([]val.Value, len(x.Lines))
+		for i, l := range x.Lines {
+			items[i] = &val.StringVal{V: l}
+		}
+	case *val.TableVal:
+		items = make([]val.Value, len(x.Rows))
+		for i, row := range x.Rows {
+			items[i] = val.NewRecord(x.Columns, row)
+		}
+	case *val.ListVal:
+		items = x.Items
+	default:
+		return nil, val.EffectReadonly, nil, fmt.Errorf("map/each expects Lines, Table, or List, got %s", input.Kind())
+	}
+
+	results := make([]val.Value, 0, len(items))
+	var effs []store.EffectEntry
+	efClass := val.EffectReadonly
+	allRecords := len(items) > 0
+
+	for _, it := range items {
+		ev.pushEnv(map[string]val.Value{lam.Param: it})
+		v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, lam.Body)
+		ev.popEnv()
+		effs = append(effs, ef...)
+		efClass = maxEffect(efClass, ec)
+		if err != nil {
+			return nil, efClass, effs, err
+		}
+		if _, isRec := v.(*val.RecordVal); !isRec {
+			allRecords = false
+		}
+		results = append(results, v)
+	}
+
+	// Promote non-empty homogeneous Record results into a Table so downstream
+	// `| sort`, `| select`, and `| where` work immediately.
+	if allRecords {
+		var cols []string
+		seen := make(map[string]struct{})
+		rows := make([]map[string]val.Value, 0, len(results))
+		for _, r := range results {
+			rec := r.(*val.RecordVal)
+			for _, k := range rec.Order {
+				if _, ok := seen[k]; !ok {
+					seen[k] = struct{}{}
+					cols = append(cols, k)
+				}
+			}
+			rows = append(rows, rec.Fields)
+		}
+		return &val.TableVal{Columns: cols, Rows: rows}, efClass, effs, nil
+	}
+
+	return &val.ListVal{Items: results}, efClass, effs, nil
 }
 
 func matchPredicate(lhs val.Value, op string, rhs val.Value) (bool, error) {

@@ -169,16 +169,37 @@ type FallbackExpr struct {
 func (e *FallbackExpr) exprNode() {}
 func (e *FallbackExpr) Pos() Span { return e.Span }
 
-// BinaryExpr is used for predicates in `where` (e.g., line contains "OOM").
+// BinaryExpr represents comparison, boolean, or arithmetic binary operations.
 type BinaryExpr struct {
 	Span  Span
-	Op    string // ==, !=, <, <=, >, >=, contains, matches
+	Op    string // &&, ||, ==, !=, <, <=, >, >=, contains, not contains, matches, not matches, +, -, *, /
 	Left  Expr
 	Right Expr
 }
 
 func (e *BinaryExpr) exprNode() {}
 func (e *BinaryExpr) Pos() Span { return e.Span }
+
+// UnaryExpr represents prefix unary operations (! and -).
+type UnaryExpr struct {
+	Span Span
+	Op   string // !, -
+	Expr Expr
+}
+
+func (e *UnaryExpr) exprNode() {}
+func (e *UnaryExpr) Pos() Span { return e.Span }
+
+// LambdaExpr is an inline single-parameter pipeline lambda: `x => expr`.
+// Lambdas are inline-only (never stored as L2 handle values).
+type LambdaExpr struct {
+	Span  Span
+	Param string
+	Body  Expr
+}
+
+func (e *LambdaExpr) exprNode() {}
+func (e *LambdaExpr) Pos() Span { return e.Span }
 
 // PipeStage is one verb in an immutable pipeline: `| verb args...`.
 type PipeStage struct {

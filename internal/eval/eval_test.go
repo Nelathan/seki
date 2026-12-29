@@ -476,3 +476,72 @@ k = job.kill()
 		t.Fatalf("expected did-you-mean emit hint, got: %+v", h3.Failure)
 	}
 }
+
+func TestTier1PipelineLambdasAndOperators(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one\ntwo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "b.txt"), []byte("1\n2\n3\n4\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "skip.log"), []byte("ignore\n"), 0o644)
+
+	res := ev.EvalCellWithCwd(ctx, `
+host = local()
+files = host.ls(".")
+txts = files | where r => r.type == "file" && r.name matches "\\.txt$"
+short_txts = files | where type == "file" && name not contains "skip"
+counts = txts | map f => { name: f.name, lines: (host.read(f.name) | count), doubled: f.size * 2 - 1 } | sort lines desc
+names = counts | map r => "file:" + r.name | lines
+emit(counts)
+emit(names)
+emit(short_txts | count)
+`, dir)
+	if res.Failure != nil {
+		t.Fatalf("Tier 1 lambda cell failed: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 3 {
+		t.Fatalf("expected 3 emits, got %d", len(res.Emits))
+	}
+	if !strings.Contains(res.Emits[0].Text, "b.txt") || !strings.Contains(res.Emits[0].Text, "4") {
+		t.Fatalf("unexpected counts table: %q", res.Emits[0].Text)
+	}
+	if res.Emits[1].Text != "file:b.txt\nfile:a.txt" {
+		t.Fatalf("unexpected mapped names: %q", res.Emits[1].Text)
+	}
+	if res.Emits[2].Text != "2" {
+		t.Fatalf("expected 2 short_txts, got %q", res.Emits[2].Text)
+	}
+
+	// Lambdas are inline-only (Tier 3 closures as L2 handles are rejected at preflight).
+	badLam := ev.EvalCell(ctx, `f = x => x + 1`)
+	if badLam.Failure == nil || !strings.Contains(badLam.Failure.Error, "inline-only") {
+		t.Fatalf("expected preflight inline-only rejection for bare lambda, got: %+v", badLam.Failure)
+	}
+
+	// Effectful | each propagates committed effects to FailureReceipt when an iteration fails.
+	effFail := ev.EvalCellWithCwd(ctx, `
+targets = ["ok.txt", "boom"]
+run_all = targets | each name => (name == "ok.txt" && host.write(name, "hi") != None || fail("stopped at " + name))
+`, dir)
+	if effFail.Failure == nil || !strings.Contains(effFail.Failure.Error, "stopped at boom") {
+		t.Fatalf("expected each failure at boom, got: %+v", effFail.Failure)
+	}
+	if len(effFail.Failure.EffectsCommitted) != 1 {
+		t.Fatalf("expected 1 committed effect from iteration 1 before failure, got: %+v", effFail.Failure.EffectsCommitted)
+	}
+
+	// List filtering, sorting, slicing with negative end arg still works.
+	resList := ev.EvalCell(ctx, `
+nums = [5, 1, 4, 2, 3]
+evens = nums | where x => x == 2 || x == 4 | sort
+sliced = nums | slice 1 -1
+emit(evens)
+emit(sliced)
+`)
+	if resList.Failure != nil {
+		t.Fatalf("list lambda/slice failed: %s", resList.Failure.Format())
+	}
+	if resList.Emits[0].Text != "[2, 4]" || resList.Emits[1].Text != "[1, 4, 2]" {
+		t.Fatalf("unexpected list emits: %+v", resList.Emits)
+	}
+}

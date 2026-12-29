@@ -116,7 +116,7 @@ func (p *parser) parseFallback() (Expr, error) {
 }
 
 func (p *parser) parsePipe() (Expr, error) {
-	input, err := p.parseComparison()
+	input, err := p.parseLambda()
 	if err != nil {
 		return nil, err
 	}
@@ -160,13 +160,13 @@ func (p *parser) parsePipeStage() (PipeStage, error) {
 		if p.peek().Kind == TokIdent && p.peekAt(1).Kind == TokAssign {
 			keyTok := p.next()
 			p.next() // '='
-			valExpr, err := p.parseComparison()
+			valExpr, err := p.parseLambda()
 			if err != nil {
 				return PipeStage{}, err
 			}
 			stage.Args = append(stage.Args, Arg{Span: keyTok.Span, Name: keyTok.Text, Value: valExpr})
 		} else {
-			argExpr, err := p.parseComparison()
+			argExpr, err := p.parseLambda()
 			if err != nil {
 				return PipeStage{}, err
 			}
@@ -188,8 +188,56 @@ func (p *parser) atStageEnd() bool {
 	}
 }
 
+func (p *parser) parseLambda() (Expr, error) {
+	if p.peek().Kind == TokIdent && p.peekAt(1).Kind == TokArrow {
+		paramTok := p.next()
+		p.next() // consume '=>'
+		p.skipNewlines()
+		body, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		return &LambdaExpr{Span: paramTok.Span, Param: paramTok.Text, Body: body}, nil
+	}
+	return p.parseOr()
+}
+
+func (p *parser) parseOr() (Expr, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().Kind == TokOr {
+		tok := p.next()
+		p.skipNewlines()
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Span: tok.Span, Op: "||", Left: left, Right: right}
+	}
+	return left, nil
+}
+
+func (p *parser) parseAnd() (Expr, error) {
+	left, err := p.parseComparison()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().Kind == TokAnd {
+		tok := p.next()
+		p.skipNewlines()
+		right, err := p.parseComparison()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Span: tok.Span, Op: "&&", Left: left, Right: right}
+	}
+	return left, nil
+}
+
 func (p *parser) parseComparison() (Expr, error) {
-	left, err := p.parsePostfix()
+	left, err := p.parseAdditive()
 	if err != nil {
 		return nil, err
 	}
@@ -210,11 +258,55 @@ func (p *parser) parseComparison() (Expr, error) {
 		return left, nil
 	}
 	p.next()
-	right, err := p.parsePostfix()
+	right, err := p.parseAdditive()
 	if err != nil {
 		return nil, err
 	}
 	return &BinaryExpr{Span: tok.Span, Op: op, Left: left, Right: right}, nil
+}
+
+func (p *parser) parseAdditive() (Expr, error) {
+	left, err := p.parseMultiplicative()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().Kind == TokPlus || p.peek().Kind == TokMinus {
+		tok := p.next()
+		right, err := p.parseMultiplicative()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Span: tok.Span, Op: tok.Text, Left: left, Right: right}
+	}
+	return left, nil
+}
+
+func (p *parser) parseMultiplicative() (Expr, error) {
+	left, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().Kind == TokStar || p.peek().Kind == TokSlash {
+		tok := p.next()
+		right, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Span: tok.Span, Op: tok.Text, Left: left, Right: right}
+	}
+	return left, nil
+}
+
+func (p *parser) parseUnary() (Expr, error) {
+	if p.peek().Kind == TokBang || p.peek().Kind == TokMinus {
+		tok := p.next()
+		operand, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Span: tok.Span, Op: tok.Text, Expr: operand}, nil
+	}
+	return p.parsePostfix()
 }
 
 func (p *parser) parsePostfix() (Expr, error) {

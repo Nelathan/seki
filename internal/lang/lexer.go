@@ -19,12 +19,20 @@ const (
 	TokPipe     // |
 	TokQuestion // ?
 	TokAssign   // =
+	TokArrow    // =>
 	TokEq       // ==
 	TokNeq      // !=
 	TokLt       // <
 	TokLte      // <=
 	TokGt       // >
 	TokGte      // >=
+	TokAnd      // &&
+	TokOr       // ||
+	TokBang     // !
+	TokPlus     // +
+	TokMinus    // -
+	TokStar     // *
+	TokSlash    // /
 	TokDot      // .
 	TokComma    // ,
 	TokColon    // :
@@ -128,8 +136,19 @@ func Tokenize(src string) ([]Token, error) {
 			continue
 		}
 
-		// Numbers (int or float, including optional leading minus when followed by digit)
-		if (ch >= '0' && ch <= '9') || (ch == '-' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9') {
+		// Numbers (int or float, including optional leading minus when followed by digit
+		// and not directly attached to a preceding value token like `a-1`).
+		isNegLit := ch == '-' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9'
+		if isNegLit && i > 0 && len(tokens) > 0 {
+			prevByte := src[i-1]
+			if prevByte != ' ' && prevByte != '\t' && prevByte != '\r' && prevByte != '\n' {
+				switch tokens[len(tokens)-1].Kind {
+				case TokIdent, TokInt, TokFloat, TokRParen, TokRBracket:
+					isNegLit = false
+				}
+			}
+		}
+		if (ch >= '0' && ch <= '9') || isNegLit {
 			start := i
 			if ch == '-' {
 				advance()
@@ -172,6 +191,11 @@ func Tokenize(src string) ([]Token, error) {
 		if i+1 < n {
 			two := src[i : i+2]
 			switch two {
+			case "=>":
+				advance()
+				advance()
+				tokens = append(tokens, Token{Kind: TokArrow, Text: two, Span: sp})
+				continue
 			case "==":
 				advance()
 				advance()
@@ -192,6 +216,16 @@ func Tokenize(src string) ([]Token, error) {
 				advance()
 				tokens = append(tokens, Token{Kind: TokGte, Text: two, Span: sp})
 				continue
+			case "&&":
+				advance()
+				advance()
+				tokens = append(tokens, Token{Kind: TokAnd, Text: two, Span: sp})
+				continue
+			case "||":
+				advance()
+				advance()
+				tokens = append(tokens, Token{Kind: TokOr, Text: two, Span: sp})
+				continue
 			}
 		}
 
@@ -206,6 +240,16 @@ func Tokenize(src string) ([]Token, error) {
 			tokens = append(tokens, Token{Kind: TokQuestion, Text: "?", Span: sp})
 		case '=':
 			tokens = append(tokens, Token{Kind: TokAssign, Text: "=", Span: sp})
+		case '!':
+			tokens = append(tokens, Token{Kind: TokBang, Text: "!", Span: sp})
+		case '+':
+			tokens = append(tokens, Token{Kind: TokPlus, Text: "+", Span: sp})
+		case '-':
+			tokens = append(tokens, Token{Kind: TokMinus, Text: "-", Span: sp})
+		case '*':
+			tokens = append(tokens, Token{Kind: TokStar, Text: "*", Span: sp})
+		case '/':
+			tokens = append(tokens, Token{Kind: TokSlash, Text: "/", Span: sp})
 		case '<':
 			tokens = append(tokens, Token{Kind: TokLt, Text: "<", Span: sp})
 		case '>':

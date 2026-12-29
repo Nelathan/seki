@@ -64,6 +64,8 @@ var l3Methods = map[string]val.Kind{
 
 var validPipeVerbs = map[string]bool{
 	"where":   true,
+	"map":     true,
+	"each":    true,
 	"select":  true,
 	"tail":    true,
 	"head":    true,
@@ -90,14 +92,16 @@ var targetMethodHints = map[string]string{
 }
 
 var pipeVerbHints = map[string]string{
-	"filter":   "where",
-	"limit":    "head",
-	"take":     "head",
-	"len":      "count",
-	"wc":       "count",
-	"uniq":     "unique",
-	"sed":      "slice",
-	"lines_of": "lines",
+	"filter":    "where",
+	"foreach":   "each",
+	"transform": "map",
+	"limit":     "head",
+	"take":      "head",
+	"len":       "count",
+	"wc":        "count",
+	"uniq":      "unique",
+	"sed":       "slice",
+	"lines_of":  "lines",
 }
 
 var builtinHints = map[string]string{
@@ -258,13 +262,53 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, inWher
 		}
 		return objKind, nil
 	case *lang.BinaryExpr:
-		if _, err := checkExpr(step, e.Left, scope, inWherePredicate); err != nil {
+		if e.Op == "&&" || e.Op == "||" {
+			if _, err := checkExpr(step, e.Left, scope, inWherePredicate); err != nil {
+				return "", err
+			}
+			if _, err := checkExpr(step, e.Right, scope, inWherePredicate); err != nil {
+				return "", err
+			}
+			return val.KindBool, nil
+		}
+		lk, err := checkExpr(step, e.Left, scope, inWherePredicate)
+		if err != nil {
 			return "", err
 		}
-		if _, err := checkExpr(step, e.Right, scope, false); err != nil {
+		rk, err := checkExpr(step, e.Right, scope, false)
+		if err != nil {
 			return "", err
 		}
-		return val.KindBool, nil
+		switch e.Op {
+		case "+", "-", "*", "/":
+			if e.Op == "+" && (lk == val.KindString || rk == val.KindString) {
+				return val.KindString, nil
+			}
+			if lk == val.KindFloat || rk == val.KindFloat {
+				return val.KindFloat, nil
+			}
+			if lk == val.KindInt && rk == val.KindInt {
+				return val.KindInt, nil
+			}
+			return "", nil
+		default:
+			return val.KindBool, nil
+		}
+	case *lang.UnaryExpr:
+		ok, err := checkExpr(step, e.Expr, scope, inWherePredicate)
+		if err != nil {
+			return "", err
+		}
+		if e.Op == "!" {
+			return val.KindBool, nil
+		}
+		return ok, nil
+	case *lang.LambdaExpr:
+		return "", &Diagnostic{
+			Step:    step,
+			Span:    e.Span,
+			Message: "lambdas (`x => ...`) are inline-only inside `| map`, `| each`, or `| where` (not L2 handle values)",
+		}
 	case *lang.FallbackExpr:
 		lk, err := checkExpr(step, e.Left, scope, false)
 		if err != nil {
@@ -433,11 +477,44 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Span,
-					Message: "where requires a single predicate (ops: contains, not contains, matches, not matches, ==, !=, <, <=, >, >=), e.g. `| where line contains \"OOM\"`",
+					Message: "where requires a single predicate or lambda, e.g. `| where line contains \"OOM\"` or `| where r => r.size > 0 && r.type == \"file\"`",
 				}
 			}
-			if _, err := checkExpr(step, st.Args[0].Value, scope, true); err != nil {
+			if lam, ok := st.Args[0].Value.(*lang.LambdaExpr); ok {
+				child := childScopeWith(scope, lam.Param, elemKindFor(curKind))
+				if _, err := checkExpr(step, lam.Body, child, false); err != nil {
+					return "", err
+				}
+			} else {
+				if _, err := checkExpr(step, st.Args[0].Value, scope, true); err != nil {
+					return "", err
+				}
+			}
+		case "map", "each":
+			if len(st.Args) != 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: fmt.Sprintf("%s requires a single lambda argument, e.g. `| %s x => x.path`", st.Verb, st.Verb),
+				}
+			}
+			lam, ok := st.Args[0].Value.(*lang.LambdaExpr)
+			if !ok {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Args[0].Span,
+					Message: fmt.Sprintf("%s expects an inline lambda `x => expr`, e.g. `| %s r => r.name`", st.Verb, st.Verb),
+				}
+			}
+			child := childScopeWith(scope, lam.Param, elemKindFor(curKind))
+			bodyKind, err := checkExpr(step, lam.Body, child, false)
+			if err != nil {
 				return "", err
+			}
+			if bodyKind == val.KindRecord {
+				curKind = val.KindTable
+			} else {
+				curKind = val.KindList
 			}
 		case "grep":
 			if len(st.Args) < 1 || len(st.Args) > 5 {
@@ -519,6 +596,26 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta) (
 	return curKind, nil
 }
 
+func elemKindFor(collectionKind val.Kind) val.Kind {
+	switch collectionKind {
+	case val.KindLines:
+		return val.KindString
+	case val.KindTable:
+		return val.KindRecord
+	default:
+		return ""
+	}
+}
+
+func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind) map[string]val.HandleMeta {
+	child := make(map[string]val.HandleMeta, len(parent)+1)
+	for k, v := range parent {
+		child[k] = v
+	}
+	child[name] = val.HandleMeta{Kind: kind}
+	return child
+}
+
 func validVerbList() string {
-	return strings.Join([]string{"where", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse"}, ", ")
+	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse"}, ", ")
 }
