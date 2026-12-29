@@ -1,0 +1,491 @@
+package val
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Kind identifies the immutable runtime type of a seki value.
+type Kind string
+
+const (
+	KindBlob          Kind = "Blob"
+	KindLines         Kind = "Lines"
+	KindTable         Kind = "Table"
+	KindRecord        Kind = "Record"
+	KindJson          Kind = "Json"
+	KindExit          Kind = "Exit"
+	KindRunningHandle Kind = "RunningHandle"
+	KindTarget        Kind = "Target"
+	KindString        Kind = "String"
+	KindInt           Kind = "Int"
+	KindFloat         Kind = "Float"
+	KindBool          Kind = "Bool"
+	KindList          Kind = "List"
+	KindNone          Kind = "None"
+)
+
+// EffectClass is the honest side-effect classification of every callable.
+type EffectClass string
+
+const (
+	EffectReadonly     EffectClass = "@readonly"
+	EffectCompensable  EffectClass = "@compensable"
+	EffectIrreversible EffectClass = "@irreversible"
+)
+
+// Value is the sealed interface for all immutable seki values.
+type Value interface {
+	Kind() Kind
+	Summary() string
+	Project() []byte
+	isValue()
+}
+
+// --- Core handle types ---
+
+type BlobVal struct {
+	Data []byte
+}
+
+func (b *BlobVal) Kind() Kind { return KindBlob }
+func (b *BlobVal) Summary() string {
+	return fmt.Sprintf("Blob(%s)", FormatBytes(len(b.Data)))
+}
+func (b *BlobVal) Project() []byte { return b.Data }
+func (*BlobVal) isValue()          {}
+
+type LinesVal struct {
+	Lines []string
+	Bytes int
+}
+
+func NewLines(raw string) *LinesVal {
+	if raw == "" {
+		return &LinesVal{Lines: nil, Bytes: 0}
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(trimmed, "\n")
+	return &LinesVal{Lines: lines, Bytes: len(raw)}
+}
+
+func NewLinesFromSlice(lines []string) *LinesVal {
+	n := 0
+	for i, l := range lines {
+		n += len(l)
+		if i < len(lines)-1 {
+			n++
+		}
+	}
+	cp := make([]string, len(lines))
+	copy(cp, lines)
+	return &LinesVal{Lines: cp, Bytes: n}
+}
+
+func (l *LinesVal) Kind() Kind { return KindLines }
+func (l *LinesVal) Summary() string {
+	return fmt.Sprintf("Lines(%s lines, %s)", FormatComma(len(l.Lines)), FormatBytes(l.Bytes))
+}
+func (l *LinesVal) Project() []byte {
+	return []byte(strings.Join(l.Lines, "\n"))
+}
+func (*LinesVal) isValue() {}
+
+type TableVal struct {
+	Columns []string
+	Rows    []map[string]Value
+}
+
+func (t *TableVal) Kind() Kind { return KindTable }
+func (t *TableVal) Summary() string {
+	return fmt.Sprintf("Table(%s rows, %d cols)", FormatComma(len(t.Rows)), len(t.Columns))
+}
+func (t *TableVal) Project() []byte {
+	var buf bytes.Buffer
+	if len(t.Columns) == 0 {
+		return []byte("(empty table)")
+	}
+	// Render compact TSV-like aligned columns for L1 projection.
+	widths := make([]int, len(t.Columns))
+	for i, col := range t.Columns {
+		widths[i] = len(col)
+	}
+	rendered := make([][]string, len(t.Rows))
+	for rIdx, row := range t.Rows {
+		cells := make([]string, len(t.Columns))
+		for cIdx, col := range t.Columns {
+			s := ""
+			if v, ok := row[col]; ok && v != nil {
+				s = ScalarString(v)
+			}
+			cells[cIdx] = s
+			if len(s) > widths[cIdx] {
+				widths[cIdx] = len(s)
+			}
+		}
+		rendered[rIdx] = cells
+	}
+	writeRow := func(cells []string) {
+		for i, c := range cells {
+			if i > 0 {
+				buf.WriteString("  ")
+			}
+			buf.WriteString(c)
+			if i < len(cells)-1 && len(c) < widths[i] {
+				buf.WriteString(strings.Repeat(" ", widths[i]-len(c)))
+			}
+		}
+		buf.WriteByte('\n')
+	}
+	writeRow(t.Columns)
+	sep := make([]string, len(t.Columns))
+	for i, w := range widths {
+		sep[i] = strings.Repeat("-", w)
+	}
+	writeRow(sep)
+	for _, r := range rendered {
+		writeRow(r)
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+func (*TableVal) isValue() {}
+
+type RecordVal struct {
+	Fields map[string]Value
+	Order  []string
+}
+
+func NewRecord(order []string, fields map[string]Value) *RecordVal {
+	if len(order) == 0 && len(fields) > 0 {
+		order = make([]string, 0, len(fields))
+		for k := range fields {
+			order = append(order, k)
+		}
+		sort.Strings(order)
+	}
+	cpFields := make(map[string]Value, len(fields))
+	for k, v := range fields {
+		cpFields[k] = v
+	}
+	cpOrder := make([]string, len(order))
+	copy(cpOrder, order)
+	return &RecordVal{Fields: cpFields, Order: cpOrder}
+}
+
+func (r *RecordVal) Kind() Kind { return KindRecord }
+func (r *RecordVal) Summary() string {
+	return fmt.Sprintf("Record(%d fields)", len(r.Fields))
+}
+func (r *RecordVal) Project() []byte {
+	var buf bytes.Buffer
+	buf.WriteString("{ ")
+	for i, k := range r.Order {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		v := r.Fields[k]
+		buf.WriteString(k)
+		buf.WriteString(": ")
+		buf.WriteString(ScalarString(v))
+	}
+	buf.WriteString(" }")
+	return buf.Bytes()
+}
+func (*RecordVal) isValue() {}
+
+type JsonVal struct {
+	Raw    []byte
+	Parsed any
+}
+
+func NewJson(raw []byte) (*JsonVal, error) {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	return &JsonVal{Raw: cp, Parsed: parsed}, nil
+}
+
+func (j *JsonVal) Kind() Kind { return KindJson }
+func (j *JsonVal) Summary() string {
+	return fmt.Sprintf("Json(%s)", FormatBytes(len(j.Raw)))
+}
+func (j *JsonVal) Project() []byte {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, j.Raw, "", "  "); err != nil {
+		return j.Raw
+	}
+	return buf.Bytes()
+}
+func (*JsonVal) isValue() {}
+
+type ExitVal struct {
+	Code     int
+	Duration time.Duration
+	Effect   EffectClass
+	TimedOut bool
+}
+
+func (e *ExitVal) Kind() Kind { return KindExit }
+func (e *ExitVal) Summary() string {
+	if e.TimedOut {
+		return fmt.Sprintf("Exit(timed_out, %s, %s)", FormatDuration(e.Duration), e.Effect)
+	}
+	return fmt.Sprintf("Exit(%d, %s, %s)", e.Code, FormatDuration(e.Duration), e.Effect)
+}
+func (e *ExitVal) Project() []byte { return []byte(e.Summary()) }
+func (*ExitVal) isValue()          {}
+
+type RunningHandleVal struct {
+	ID         string
+	Cmd        string
+	TargetDesc string
+	Status     string
+}
+
+func (r *RunningHandleVal) Kind() Kind { return KindRunningHandle }
+func (r *RunningHandleVal) Summary() string {
+	return fmt.Sprintf("RunningHandle(%s, %s)", r.ID, r.Status)
+}
+func (r *RunningHandleVal) Project() []byte { return []byte(r.Summary()) }
+func (*RunningHandleVal) isValue()          {}
+
+// TargetHop represents one composable execution boundary (local, ssh, ct, docker).
+type TargetHop struct {
+	Kind string // "local", "ssh", "ct", "docker"
+	Arg  string // host, container id, docker container name
+}
+
+type TargetVal struct {
+	Hops []TargetHop
+}
+
+func LocalTarget() *TargetVal {
+	return &TargetVal{Hops: []TargetHop{{Kind: "local"}}}
+}
+
+func (t *TargetVal) WithHop(kind, arg string) *TargetVal {
+	hops := make([]TargetHop, len(t.Hops)+1)
+	copy(hops, t.Hops)
+	hops[len(t.Hops)] = TargetHop{Kind: kind, Arg: arg}
+	return &TargetVal{Hops: hops}
+}
+
+func (t *TargetVal) Describe() string {
+	parts := make([]string, len(t.Hops))
+	for i, h := range t.Hops {
+		if h.Arg == "" {
+			parts[i] = h.Kind
+		} else {
+			parts[i] = h.Kind + ":" + h.Arg
+		}
+	}
+	return strings.Join(parts, " -> ")
+}
+
+func (t *TargetVal) Kind() Kind      { return KindTarget }
+func (t *TargetVal) Summary() string { return fmt.Sprintf("Target(%s)", t.Describe()) }
+func (t *TargetVal) Project() []byte { return []byte(t.Summary()) }
+func (*TargetVal) isValue()          {}
+
+// --- Scalar & helper values ---
+
+type StringVal struct{ V string }
+
+func (s *StringVal) Kind() Kind      { return KindString }
+func (s *StringVal) Summary() string { return fmt.Sprintf("String(%d B)", len(s.V)) }
+func (s *StringVal) Project() []byte { return []byte(s.V) }
+func (*StringVal) isValue()          {}
+
+type IntVal struct{ V int64 }
+
+func (i *IntVal) Kind() Kind      { return KindInt }
+func (i *IntVal) Summary() string { return fmt.Sprintf("Int(%d)", i.V) }
+func (i *IntVal) Project() []byte { return []byte(strconv.FormatInt(i.V, 10)) }
+func (*IntVal) isValue()          {}
+
+type FloatVal struct{ V float64 }
+
+func (f *FloatVal) Kind() Kind      { return KindFloat }
+func (f *FloatVal) Summary() string { return fmt.Sprintf("Float(%g)", f.V) }
+func (f *FloatVal) Project() []byte { return []byte(strconv.FormatFloat(f.V, 'f', -1, 64)) }
+func (*FloatVal) isValue()          {}
+
+type BoolVal struct{ V bool }
+
+func (b *BoolVal) Kind() Kind      { return KindBool }
+func (b *BoolVal) Summary() string { return fmt.Sprintf("Bool(%t)", b.V) }
+func (b *BoolVal) Project() []byte { return []byte(strconv.FormatBool(b.V)) }
+func (*BoolVal) isValue()          {}
+
+type ListVal struct{ Items []Value }
+
+func (l *ListVal) Kind() Kind      { return KindList }
+func (l *ListVal) Summary() string { return fmt.Sprintf("List(%d items)", len(l.Items)) }
+func (l *ListVal) Project() []byte {
+	parts := make([]string, len(l.Items))
+	for i, it := range l.Items {
+		parts[i] = ScalarString(it)
+	}
+	return []byte("[" + strings.Join(parts, ", ") + "]")
+}
+func (*ListVal) isValue() {}
+
+type NoneVal struct{}
+
+func (*NoneVal) Kind() Kind      { return KindNone }
+func (*NoneVal) Summary() string { return "None" }
+func (*NoneVal) Project() []byte { return []byte("None") }
+func (*NoneVal) isValue()        {}
+
+// --- Formatting helpers ---
+
+func ScalarString(v Value) string {
+	if v == nil {
+		return "None"
+	}
+	switch x := v.(type) {
+	case *StringVal:
+		return x.V
+	case *IntVal:
+		return strconv.FormatInt(x.V, 10)
+	case *FloatVal:
+		return strconv.FormatFloat(x.V, 'f', -1, 64)
+	case *BoolVal:
+		return strconv.FormatBool(x.V)
+	case *NoneVal:
+		return "None"
+	default:
+		return v.Summary()
+	}
+}
+
+// FormatReceipt renders the canonical 1-line L1 receipt per SPEC.md §3.
+func FormatReceipt(name string, v Value, exit *ExitVal, dur time.Duration, effect EffectClass) string {
+	if effect == "" {
+		effect = EffectReadonly
+	}
+	exitPart := "exit=0"
+	if exit != nil {
+		if exit.TimedOut {
+			exitPart = "exit=timed_out"
+		} else {
+			exitPart = fmt.Sprintf("exit=%d", exit.Code)
+		}
+		if exit.Duration > 0 {
+			dur = exit.Duration
+		}
+		if exit.Effect != "" {
+			effect = exit.Effect
+		}
+	}
+	return fmt.Sprintf("%s: %s | %s | %s | %s", name, v.Summary(), exitPart, FormatDuration(dur), effect)
+}
+
+func FormatBytes(n int) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%d KB", (n+512)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
+}
+
+func FormatDuration(d time.Duration) string {
+	if d < time.Millisecond {
+		return fmt.Sprintf("%dus", d.Microseconds())
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	return fmt.Sprintf("%.2fs", d.Seconds())
+}
+
+func FormatComma(n int) string {
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+	}
+	for i := rem; i < len(s); i += 3 {
+		if len(out) > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, s[i:i+3]...)
+	}
+	return string(out)
+}
+
+// FromJSONValue converts a Go json.Unmarshal value into a seki Value.
+func FromJSONValue(x any) Value {
+	switch v := x.(type) {
+	case nil:
+		return &NoneVal{}
+	case bool:
+		return &BoolVal{V: v}
+	case float64:
+		if float64(int64(v)) == v {
+			return &IntVal{V: int64(v)}
+		}
+		return &FloatVal{V: v}
+	case string:
+		return &StringVal{V: v}
+	case []any:
+		// If it's a homogeneous array of objects, promote to TableVal.
+		if len(v) > 0 {
+			allObj := true
+			colSet := make(map[string]struct{})
+			var cols []string
+			rows := make([]map[string]Value, 0, len(v))
+			for _, elem := range v {
+				m, ok := elem.(map[string]any)
+				if !ok {
+					allObj = false
+					break
+				}
+				row := make(map[string]Value, len(m))
+				for k, mv := range m {
+					if _, seen := colSet[k]; !seen {
+						colSet[k] = struct{}{}
+						cols = append(cols, k)
+					}
+					row[k] = FromJSONValue(mv)
+				}
+				rows = append(rows, row)
+			}
+			if allObj {
+				sort.Strings(cols)
+				return &TableVal{Columns: cols, Rows: rows}
+			}
+		}
+		items := make([]Value, len(v))
+		for i, elem := range v {
+			items[i] = FromJSONValue(elem)
+		}
+		return &ListVal{Items: items}
+	case map[string]any:
+		fields := make(map[string]Value, len(v))
+		order := make([]string, 0, len(v))
+		for k, mv := range v {
+			order = append(order, k)
+			fields[k] = FromJSONValue(mv)
+		}
+		sort.Strings(order)
+		return NewRecord(order, fields)
+	default:
+		return &StringVal{V: fmt.Sprintf("%v", v)}
+	}
+}

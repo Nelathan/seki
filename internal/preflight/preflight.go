@@ -1,0 +1,386 @@
+package preflight
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Nelathan/seki/internal/lang"
+	"github.com/Nelathan/seki/internal/val"
+)
+
+const DefaultEmitMaxBytes = 4096
+const HardEmitMaxBytes = 65536
+
+// Diagnostic is a single-fix preflight error tied to a 1-based statement step.
+type Diagnostic struct {
+	Step    int
+	Span    lang.Span
+	Message string
+}
+
+func (d *Diagnostic) Error() string {
+	return fmt.Sprintf("preflight step %d (%s): %s", d.Step, d.Span, d.Message)
+}
+
+var builtinFuncs = map[string]val.Kind{
+	"local":   val.KindTarget,
+	"ssh":     val.KindTarget,
+	"emit":    val.KindNone,
+	"fail":    val.KindNone,
+	"compact": val.KindRecord,
+	"preview": val.KindString,
+	"handles": val.KindTable,
+	"effects": val.KindTable,
+}
+
+var targetMethods = map[string]val.Kind{
+	"ct":     val.KindTarget,
+	"docker": val.KindTarget,
+	"exec":   val.KindLines,
+	"run":    val.KindRunningHandle,
+	"read":   val.KindLines,
+	"write":  val.KindExit,
+	"ls":     val.KindTable,
+}
+
+var jobMethods = map[string]val.Kind{
+	"status":  val.KindRecord,
+	"tail":    val.KindLines,
+	"wait":    val.KindExit,
+	"inspect": val.KindRecord,
+	"kill":    val.KindExit,
+}
+
+var l3Methods = map[string]val.Kind{
+	"zoom":   val.KindTable,
+	"search": val.KindTable,
+}
+
+var validPipeVerbs = map[string]bool{
+	"where":   true,
+	"select":  true,
+	"tail":    true,
+	"head":    true,
+	"count":   true,
+	"grep":    true,
+	"sort":    true,
+	"json":    true,
+	"lines":   true,
+	"unique":  true,
+	"reverse": true,
+}
+
+// Check runs sub-second static validation over a parsed cell against the
+// current immutable L2 handle table before any statement executes.
+func Check(cell *lang.Cell, existingHandles map[string]val.Kind) error {
+	scope := make(map[string]val.Kind, len(existingHandles)+len(cell.Stmts))
+	for k, v := range existingHandles {
+		scope[k] = v
+	}
+
+	for idx, stmt := range cell.Stmts {
+		step := idx + 1
+		switch s := stmt.(type) {
+		case *lang.AssignStmt:
+			if _, exists := scope[s.Name]; exists {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("handle %q is immutable and already bound; bind a new name (e.g. %s_2)", s.Name, s.Name),
+				}
+			}
+			if _, isBuiltin := builtinFuncs[s.Name]; isBuiltin || s.Name == "l3" {
+				return &Diagnostic{
+					Step:    step,
+					Span:    s.Span,
+					Message: fmt.Sprintf("cannot bind reserved name %q; choose a different handle name", s.Name),
+				}
+			}
+			kind, err := checkExpr(step, s.Expr, scope, false)
+			if err != nil {
+				return err
+			}
+			scope[s.Name] = kind
+		case *lang.ExprStmt:
+			if _, err := checkExpr(step, s.Expr, scope, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkExpr(step int, expr lang.Expr, scope map[string]val.Kind, inWherePredicate bool) (val.Kind, error) {
+	switch e := expr.(type) {
+	case *lang.StringLit:
+		return val.KindString, nil
+	case *lang.IntLit:
+		return val.KindInt, nil
+	case *lang.FloatLit:
+		return val.KindFloat, nil
+	case *lang.BoolLit:
+		return val.KindBool, nil
+	case *lang.NoneLit:
+		return val.KindNone, nil
+	case *lang.ListLit:
+		for _, it := range e.Items {
+			if _, err := checkExpr(step, it, scope, false); err != nil {
+				return "", err
+			}
+		}
+		return val.KindList, nil
+	case *lang.RecordLit:
+		for _, ent := range e.Entries {
+			if _, err := checkExpr(step, ent.Value, scope, false); err != nil {
+				return "", err
+			}
+		}
+		return val.KindRecord, nil
+	case *lang.IdentExpr:
+		if e.Name == "l3" {
+			return "", nil // namespace
+		}
+		if k, ok := scope[e.Name]; ok {
+			return k, nil
+		}
+		if k, ok := builtinFuncs[e.Name]; ok {
+			return k, nil
+		}
+		if inWherePredicate {
+			// Inside `where`, bare identifiers like `line` or column names are row fields.
+			return "", nil
+		}
+		return "", &Diagnostic{
+			Step:    step,
+			Span:    e.Span,
+			Message: fmt.Sprintf("unbound handle %q; check spelling or run `handles()` to list bound L2 handles", e.Name),
+		}
+	case *lang.FieldExpr:
+		objKind, err := checkExpr(step, e.Object, scope, inWherePredicate)
+		if err != nil {
+			return "", err
+		}
+		if id, ok := e.Object.(*lang.IdentExpr); ok && id.Name == "l3" {
+			if ret, ok := l3Methods[e.Field]; ok {
+				return ret, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown l3 method %q; valid l3 methods: zoom, search", e.Field),
+			}
+		}
+		if objKind == val.KindTarget {
+			if ret, ok := targetMethods[e.Field]; ok {
+				return ret, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown Target method %q; valid methods: ct, docker, exec, run, read, write, ls", e.Field),
+			}
+		}
+		if objKind == val.KindRunningHandle {
+			if ret, ok := jobMethods[e.Field]; ok {
+				return ret, nil
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unknown RunningHandle method %q; valid methods: status, tail, wait, inspect, kill", e.Field),
+			}
+		}
+		return "", nil
+	case *lang.IndexExpr:
+		if _, err := checkExpr(step, e.Object, scope, false); err != nil {
+			return "", err
+		}
+		if _, err := checkExpr(step, e.Index, scope, false); err != nil {
+			return "", err
+		}
+		return "", nil
+	case *lang.BinaryExpr:
+		if _, err := checkExpr(step, e.Left, scope, inWherePredicate); err != nil {
+			return "", err
+		}
+		if _, err := checkExpr(step, e.Right, scope, false); err != nil {
+			return "", err
+		}
+		return val.KindBool, nil
+	case *lang.FallbackExpr:
+		lk, err := checkExpr(step, e.Left, scope, false)
+		if err != nil {
+			return "", err
+		}
+		rk, err := checkExpr(step, e.Right, scope, false)
+		if err != nil {
+			return "", err
+		}
+		if lk != "" {
+			return lk, nil
+		}
+		return rk, nil
+	case *lang.CallExpr:
+		return checkCall(step, e, scope)
+	case *lang.PipeExpr:
+		return checkPipe(step, e, scope)
+	default:
+		return "", nil
+	}
+}
+
+func checkCall(step int, call *lang.CallExpr, scope map[string]val.Kind) (val.Kind, error) {
+	// Validate arguments first.
+	for _, a := range call.Args {
+		if _, err := checkExpr(step, a.Value, scope, false); err != nil {
+			return "", err
+		}
+	}
+
+	switch callee := call.Callee.(type) {
+	case *lang.IdentExpr:
+		retKind, ok := builtinFuncs[callee.Name]
+		if !ok {
+			if _, bound := scope[callee.Name]; bound {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: fmt.Sprintf("handle %q is not callable; call a method like %s.exec(...) or pipe it with '|'", callee.Name, callee.Name),
+				}
+			}
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    call.Span,
+				Message: fmt.Sprintf("unknown function %q; run `seki guide` for built-in primitives", callee.Name),
+			}
+		}
+		if callee.Name == "emit" {
+			if len(call.Args) == 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: "emit() requires an expression: emit(expr, max_bytes=4096)",
+				}
+			}
+			for _, a := range call.Args {
+				if a.Name == "max_bytes" {
+					if lit, ok := a.Value.(*lang.IntLit); ok {
+						if lit.Value <= 0 || lit.Value > HardEmitMaxBytes {
+							return "", &Diagnostic{
+								Step:    step,
+								Span:    a.Span,
+								Message: fmt.Sprintf("emit max_bytes=%d out of range (1..%d); slice with `| tail N` or `| head N`", lit.Value, HardEmitMaxBytes),
+							}
+						}
+					}
+				}
+			}
+		}
+		return retKind, nil
+	case *lang.FieldExpr:
+		retKind, err := checkExpr(step, callee, scope, false)
+		if err != nil {
+			return "", err
+		}
+		// Check on_timeout policy on .run() / .exec()
+		if callee.Field == "run" || callee.Field == "exec" {
+			for _, a := range call.Args {
+				if a.Name == "on_timeout" {
+					if s, ok := a.Value.(*lang.StringLit); ok && s.Value != "kill" && s.Value != "detach" {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    a.Span,
+							Message: fmt.Sprintf("invalid on_timeout=%q; use \"kill\" or \"detach\"", s.Value),
+						}
+					}
+				}
+			}
+		}
+		return retKind, nil
+	default:
+		return checkExpr(step, call.Callee, scope, false)
+	}
+}
+
+func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.Kind) (val.Kind, error) {
+	curKind, err := checkExpr(step, pipe.Input, scope, false)
+	if err != nil {
+		return "", err
+	}
+	for _, st := range pipe.Stages {
+		if !validPipeVerbs[st.Verb] {
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    st.Span,
+				Message: fmt.Sprintf("unknown pipeline verb %q; valid verbs: %s", st.Verb, validVerbList()),
+			}
+		}
+		switch st.Verb {
+		case "where":
+			if len(st.Args) != 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "where requires a single predicate, e.g. `| where line contains \"OOM\"`",
+				}
+			}
+			if _, err := checkExpr(step, st.Args[0].Value, scope, true); err != nil {
+				return "", err
+			}
+		case "grep":
+			if len(st.Args) != 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "grep requires a pattern string, e.g. `| grep \"ERROR\"`",
+				}
+			}
+			if _, err := checkExpr(step, st.Args[0].Value, scope, false); err != nil {
+				return "", err
+			}
+			curKind = val.KindLines
+		case "tail", "head":
+			if len(st.Args) > 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: fmt.Sprintf("%s takes at most 1 integer argument, e.g. `| %s 20`", st.Verb, st.Verb),
+				}
+			}
+			if len(st.Args) == 1 {
+				if _, err := checkExpr(step, st.Args[0].Value, scope, false); err != nil {
+					return "", err
+				}
+			}
+		case "count":
+			if len(st.Args) != 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "count takes no arguments: `| count`",
+				}
+			}
+			curKind = val.KindInt
+		case "select":
+			if len(st.Args) == 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "select requires at least one column name, e.g. `| select name, status`",
+				}
+			}
+			curKind = val.KindTable
+		case "json":
+			curKind = val.KindJson
+		case "lines":
+			curKind = val.KindLines
+		case "sort", "unique", "reverse":
+			// Preserve curKind
+		}
+	}
+	return curKind, nil
+}
+
+func validVerbList() string {
+	return strings.Join([]string{"where", "select", "tail", "head", "count", "grep", "sort", "json", "lines", "unique", "reverse"}, ", ")
+}

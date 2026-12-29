@@ -1,0 +1,90 @@
+package guide
+
+// Text is the ~1,200-token self-describing v0.1 spec printed by `seki guide`.
+// Keep it exact to implemented behavior; never advertise unimplemented calls.
+const Text = `# seki v0.1 — Agent Orchestration REPL Guide
+
+seki separates the Data Plane (L2 immutable handles) from the Attention Plane
+(L1 context). Commands never dump raw stdout into L1; every binding returns a
+one-line metadata receipt:
+
+  h1: Lines(4,820 lines, 312 KB) | exit=0 | 140ms | @readonly
+
+To read data into L1, slice it in L2 and project explicitly with emit(...).
+
+## 1. Statements & Immutable L2 Handles
+- One or more statements per cell, separated by newlines or ';'.
+- Bind a named handle:   logs = host.exec("dmesg")
+- Unnamed expression:    host.exec("uptime")   # auto-binds h1, h2, ...
+- Handles are IMMUTABLE. Rebinding an existing name fails preflight; pick a new
+  name (e.g. logs_2).
+- List bound handles:    emit(handles())
+- List effect_log:       emit(effects())
+
+## 2. Core Types
+Blob | Lines | Table | Record | Json | Exit | RunningHandle | Target
+Scalars: String, Int, Float, Bool (true/false), None, List [...], Record { k: v }
+
+Field & index access:
+  rec.field        rec["key"]        lines[0]        lines[-1]        tbl[0]
+
+## 3. Typed Capabilities (No Nested Shell Escaping)
+  host = local()
+  pve  = ssh("pve")                  # multiplexed OpenSSH ControlMaster
+  ct   = pve.ct(104)                 # Proxmox pct exec
+  app  = ct.docker("app")            # docker exec
+
+Target methods:
+  t.exec(cmd, timeout="30s", on_timeout="kill"|"detach", effect="@readonly"|"@compensable"|"@irreversible", undo="...")
+      -> Lines (or RunningHandle if timed out with on_timeout="detach")
+  t.run(cmd, timeout="60s", on_timeout="detach")
+      -> RunningHandle (detaches immediately if timeout omitted)
+  t.read(path)                       -> Lines   (@readonly)
+  t.write(path, content, dry_run=false) -> Exit (@compensable; @readonly if dry_run=true)
+  t.ls(path=".")                     -> Table(name, type, size, mode) (@readonly)
+
+RunningHandle methods (live jobs survive across turns):
+  job.status()                       -> Record(id, status, exit_code, duration, bytes)
+  job.inspect()                      -> Record(id, target, cmd, status, exit_code, duration, bytes)
+  job.tail(50)                       -> Lines
+  job.wait("30s")                    -> Exit
+  job.kill()                         -> Exit (@irreversible)
+
+## 4. Immutable Pipelines (|) & Failable Chaining (?)
+Pipelines never mutate the source handle:
+  ooms = logs | where line contains "OOM" | tail 20
+  big  = files | where size > 1024 | sort size desc | select name, size | head 10
+  n    = ooms | count
+
+Pipeline verbs (both "| tail 20" and "| tail(20)" work):
+  where <field> <op> <val>   ops: contains, matches, ==, !=, <, <=, >, >=
+                             (for Lines, use field name "line")
+  grep <regex>               filter Lines by Go regexp
+  head [N] / tail [N]        first/last N lines or rows (default 10)
+  select col1, col2          project Table columns
+  sort [col] [desc]          sort Lines or Table
+  count                      count Lines, Table rows, or List items -> Int
+  json                       parse Lines/String JSON into Table/Record/List
+  lines                      convert value to Lines
+  unique / reverse           deduplicate Lines / reverse Lines or Table
+
+Failable fallback (Verse ?):
+  cfg = host.read("/etc/app.toml") ? host.read("/etc/app.default.toml") ? fail("no config")
+
+## 5. Explicit L1 Projection: emit(...)
+  emit(expr, max_bytes=4096)         # hard cap: 65536
+If projection exceeds max_bytes, seki rejects it with a 1-line size diagnostic;
+slice with | head N, | tail N, | grep "...", or | select ... first.
+
+## 6. Preflight, Effect Classes & Roll-Forward Salvage
+- Every cell passes static preflight BEFORE any statement runs (syntax, handle
+  resolution, immutability, method/verb names, emit cap).
+- If statement k fails at runtime, statements 1..k-1 STAY BOUND in L2 and seki
+  returns a FailureReceipt listing salvaged_handles and effects_committed.
+  Inspect salvaged handles and roll forward—never re-fetch completed work.
+
+## 7. Cold History (L3) & Compaction
+  hist = l3.zoom(1, 5)               -> Table(turn, source, receipts, error)
+  hits = l3.search("OOM")            -> Table(turn, source, receipts, error)
+  compact(1, 3, "short chapter summary")
+`

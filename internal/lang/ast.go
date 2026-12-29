@@ -1,0 +1,186 @@
+package lang
+
+import "fmt"
+
+// Span locates a token or AST node in the cell source (1-based line/col).
+type Span struct {
+	Line int
+	Col  int
+}
+
+func (s Span) String() string {
+	return fmt.Sprintf("L%d:%d", s.Line, s.Col)
+}
+
+// Cell is a parsed sequence of statements submitted in one REPL turn.
+type Cell struct {
+	Stmts []Stmt
+}
+
+// Stmt is a top-level statement in a cell.
+type Stmt interface {
+	stmtNode()
+	Pos() Span
+}
+
+type AssignStmt struct {
+	Span Span
+	Name string
+	Expr Expr
+}
+
+func (s *AssignStmt) stmtNode() {}
+func (s *AssignStmt) Pos() Span { return s.Span }
+
+type ExprStmt struct {
+	Span Span
+	Expr Expr
+}
+
+func (s *ExprStmt) stmtNode() {}
+func (s *ExprStmt) Pos() Span { return s.Span }
+
+// Expr is a value-producing expression.
+type Expr interface {
+	exprNode()
+	Pos() Span
+}
+
+type IdentExpr struct {
+	Span Span
+	Name string
+}
+
+func (e *IdentExpr) exprNode() {}
+func (e *IdentExpr) Pos() Span { return e.Span }
+
+type StringLit struct {
+	Span  Span
+	Value string
+}
+
+func (e *StringLit) exprNode() {}
+func (e *StringLit) Pos() Span { return e.Span }
+
+type IntLit struct {
+	Span  Span
+	Value int64
+}
+
+func (e *IntLit) exprNode() {}
+func (e *IntLit) Pos() Span { return e.Span }
+
+type FloatLit struct {
+	Span  Span
+	Value float64
+}
+
+func (e *FloatLit) exprNode() {}
+func (e *FloatLit) Pos() Span { return e.Span }
+
+type BoolLit struct {
+	Span  Span
+	Value bool
+}
+
+func (e *BoolLit) exprNode() {}
+func (e *BoolLit) Pos() Span { return e.Span }
+
+type NoneLit struct {
+	Span Span
+}
+
+func (e *NoneLit) exprNode() {}
+func (e *NoneLit) Pos() Span { return e.Span }
+
+type ListLit struct {
+	Span  Span
+	Items []Expr
+}
+
+func (e *ListLit) exprNode() {}
+func (e *ListLit) Pos() Span { return e.Span }
+
+type RecordEntry struct {
+	Key   string
+	Value Expr
+}
+
+type RecordLit struct {
+	Span    Span
+	Entries []RecordEntry
+}
+
+func (e *RecordLit) exprNode() {}
+func (e *RecordLit) Pos() Span { return e.Span }
+
+// Arg is a positional (Name == "") or keyword (Name != "") call argument.
+type Arg struct {
+	Span  Span
+	Name  string
+	Value Expr
+}
+
+type CallExpr struct {
+	Span   Span
+	Callee Expr // IdentExpr or FieldExpr (method call)
+	Args   []Arg
+}
+
+func (e *CallExpr) exprNode() {}
+func (e *CallExpr) Pos() Span { return e.Span }
+
+type FieldExpr struct {
+	Span   Span
+	Object Expr
+	Field  string
+}
+
+func (e *FieldExpr) exprNode() {}
+func (e *FieldExpr) Pos() Span { return e.Span }
+
+type IndexExpr struct {
+	Span   Span
+	Object Expr
+	Index  Expr
+}
+
+func (e *IndexExpr) exprNode() {}
+func (e *IndexExpr) Pos() Span { return e.Span }
+
+// FallbackExpr implements Verse-style failable chaining: Left ? Right.
+type FallbackExpr struct {
+	Span  Span
+	Left  Expr
+	Right Expr
+}
+
+func (e *FallbackExpr) exprNode() {}
+func (e *FallbackExpr) Pos() Span { return e.Span }
+
+// BinaryExpr is used for predicates in `where` (e.g., line contains "OOM").
+type BinaryExpr struct {
+	Span  Span
+	Op    string // ==, !=, <, <=, >, >=, contains, matches
+	Left  Expr
+	Right Expr
+}
+
+func (e *BinaryExpr) exprNode() {}
+func (e *BinaryExpr) Pos() Span { return e.Span }
+
+// PipeStage is one verb in an immutable pipeline: `| verb args...`.
+type PipeStage struct {
+	Span Span
+	Verb string
+	Args []Arg
+}
+
+type PipeExpr struct {
+	Span   Span
+	Input  Expr
+	Stages []PipeStage
+}
+
+func (e *PipeExpr) exprNode() {}
+func (e *PipeExpr) Pos() Span { return e.Span }

@@ -1,0 +1,406 @@
+package lang
+
+import (
+	"fmt"
+	"strconv"
+)
+
+type parser struct {
+	tokens []Token
+	pos    int
+}
+
+func ParseCell(src string) (*Cell, error) {
+	tokens, err := Tokenize(src)
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{tokens: tokens}
+	cell := &Cell{}
+	p.skipSep()
+	for p.peek().Kind != TokEOF {
+		stmt, err := p.parseStmt()
+		if err != nil {
+			return nil, err
+		}
+		cell.Stmts = append(cell.Stmts, stmt)
+		// Expect statement separator or EOF.
+		if p.peek().Kind == TokNewline || p.peek().Kind == TokSemi {
+			p.skipSep()
+		} else if p.peek().Kind != TokEOF {
+			return nil, fmt.Errorf("%s: unexpected token %q after statement; separate statements with a newline or ';'", p.peek().Span, p.peek().Text)
+		}
+	}
+	return cell, nil
+}
+
+func (p *parser) peek() Token {
+	if p.pos >= len(p.tokens) {
+		return p.tokens[len(p.tokens)-1]
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *parser) peekAt(offset int) Token {
+	idx := p.pos + offset
+	if idx >= len(p.tokens) {
+		return p.tokens[len(p.tokens)-1]
+	}
+	return p.tokens[idx]
+}
+
+func (p *parser) next() Token {
+	t := p.peek()
+	if p.pos < len(p.tokens)-1 {
+		p.pos++
+	}
+	return t
+}
+
+func (p *parser) skipSep() {
+	for p.peek().Kind == TokNewline || p.peek().Kind == TokSemi {
+		p.next()
+	}
+}
+
+func (p *parser) skipNewlines() {
+	for p.peek().Kind == TokNewline {
+		p.next()
+	}
+}
+
+func (p *parser) parseStmt() (Stmt, error) {
+	sp := p.peek().Span
+
+	// Optional `let` keyword alias for agent DX (`let h1 = ...`).
+	if p.peek().Kind == TokIdent && p.peek().Text == "let" && p.peekAt(1).Kind == TokIdent && p.peekAt(2).Kind == TokAssign {
+		p.next() // consume `let`
+	}
+
+	if p.peek().Kind == TokIdent && p.peekAt(1).Kind == TokAssign {
+		nameTok := p.next()
+		p.next() // consume '='
+		expr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &AssignStmt{Span: sp, Name: nameTok.Text, Expr: expr}, nil
+	}
+
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	return &ExprStmt{Span: sp, Expr: expr}, nil
+}
+
+func (p *parser) parseExpr() (Expr, error) {
+	return p.parseFallback()
+}
+
+func (p *parser) parseFallback() (Expr, error) {
+	left, err := p.parsePipe()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind == TokQuestion {
+		q := p.next()
+		p.skipNewlines()
+		right, err := p.parseFallback()
+		if err != nil {
+			return nil, err
+		}
+		return &FallbackExpr{Span: q.Span, Left: left, Right: right}, nil
+	}
+	return left, nil
+}
+
+func (p *parser) parsePipe() (Expr, error) {
+	input, err := p.parseComparison()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind != TokPipe {
+		return input, nil
+	}
+	pipe := &PipeExpr{Span: input.Pos(), Input: input}
+	for p.peek().Kind == TokPipe {
+		p.next() // consume '|'
+		p.skipNewlines()
+		stage, err := p.parsePipeStage()
+		if err != nil {
+			return nil, err
+		}
+		pipe.Stages = append(pipe.Stages, stage)
+	}
+	return pipe, nil
+}
+
+func (p *parser) parsePipeStage() (PipeStage, error) {
+	verbTok := p.peek()
+	if verbTok.Kind != TokIdent {
+		return PipeStage{}, fmt.Errorf("%s: expected pipeline verb after '|', got %q", verbTok.Span, verbTok.Text)
+	}
+	p.next()
+	stage := PipeStage{Span: verbTok.Span, Verb: verbTok.Text}
+
+	// Allow parenthesized call syntax: `| tail(20)` or `| grep("OOM")`.
+	if p.peek().Kind == TokLParen {
+		args, err := p.parseArgList()
+		if err != nil {
+			return PipeStage{}, err
+		}
+		stage.Args = args
+		return stage, nil
+	}
+
+	// Space-separated Nushell-style stage args until '|', '?', newline, ';', ')', ']', '}', EOF.
+	for !p.atStageEnd() {
+		// Keyword arg inside stage: key=val
+		if p.peek().Kind == TokIdent && p.peekAt(1).Kind == TokAssign {
+			keyTok := p.next()
+			p.next() // '='
+			valExpr, err := p.parseComparison()
+			if err != nil {
+				return PipeStage{}, err
+			}
+			stage.Args = append(stage.Args, Arg{Span: keyTok.Span, Name: keyTok.Text, Value: valExpr})
+		} else {
+			argExpr, err := p.parseComparison()
+			if err != nil {
+				return PipeStage{}, err
+			}
+			stage.Args = append(stage.Args, Arg{Span: argExpr.Pos(), Value: argExpr})
+		}
+		if p.peek().Kind == TokComma {
+			p.next()
+		}
+	}
+	return stage, nil
+}
+
+func (p *parser) atStageEnd() bool {
+	switch p.peek().Kind {
+	case TokEOF, TokNewline, TokSemi, TokPipe, TokQuestion, TokRParen, TokRBracket, TokRBrace:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *parser) parseComparison() (Expr, error) {
+	left, err := p.parsePostfix()
+	if err != nil {
+		return nil, err
+	}
+	tok := p.peek()
+	op := ""
+	switch tok.Kind {
+	case TokEq, TokNeq, TokLt, TokLte, TokGt, TokGte:
+		op = tok.Text
+	case TokIdent:
+		if tok.Text == "contains" || tok.Text == "matches" {
+			op = tok.Text
+		}
+	}
+	if op == "" {
+		return left, nil
+	}
+	p.next()
+	right, err := p.parsePostfix()
+	if err != nil {
+		return nil, err
+	}
+	return &BinaryExpr{Span: tok.Span, Op: op, Left: left, Right: right}, nil
+}
+
+func (p *parser) parsePostfix() (Expr, error) {
+	expr, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		switch p.peek().Kind {
+		case TokDot:
+			p.next()
+			fieldTok := p.peek()
+			if fieldTok.Kind != TokIdent {
+				return nil, fmt.Errorf("%s: expected field or method name after '.', got %q", fieldTok.Span, fieldTok.Text)
+			}
+			p.next()
+			expr = &FieldExpr{Span: fieldTok.Span, Object: expr, Field: fieldTok.Text}
+		case TokLParen:
+			args, err := p.parseArgList()
+			if err != nil {
+				return nil, err
+			}
+			expr = &CallExpr{Span: expr.Pos(), Callee: expr, Args: args}
+		case TokLBracket:
+			lb := p.next()
+			idxExpr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if p.peek().Kind != TokRBracket {
+				return nil, fmt.Errorf("%s: expected ']' after index expression", p.peek().Span)
+			}
+			p.next()
+			expr = &IndexExpr{Span: lb.Span, Object: expr, Index: idxExpr}
+		default:
+			return expr, nil
+		}
+	}
+}
+
+func (p *parser) parseArgList() ([]Arg, error) {
+	if p.peek().Kind != TokLParen {
+		return nil, fmt.Errorf("%s: expected '('", p.peek().Span)
+	}
+	p.next()
+	p.skipNewlines()
+	var args []Arg
+	for p.peek().Kind != TokRParen {
+		if p.peek().Kind == TokEOF {
+			return nil, fmt.Errorf("%s: unclosed '(' in argument list; add ')'", p.peek().Span)
+		}
+		if p.peek().Kind == TokIdent && p.peekAt(1).Kind == TokAssign {
+			keyTok := p.next()
+			p.next() // '='
+			p.skipNewlines()
+			valExpr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, Arg{Span: keyTok.Span, Name: keyTok.Text, Value: valExpr})
+		} else {
+			valExpr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, Arg{Span: valExpr.Pos(), Value: valExpr})
+		}
+		p.skipNewlines()
+		if p.peek().Kind == TokComma {
+			p.next()
+			p.skipNewlines()
+		} else if p.peek().Kind != TokRParen {
+			return nil, fmt.Errorf("%s: expected ',' or ')' in argument list, got %q", p.peek().Span, p.peek().Text)
+		}
+	}
+	p.next() // consume ')'
+	return args, nil
+}
+
+func (p *parser) parsePrimary() (Expr, error) {
+	tok := p.peek()
+	switch tok.Kind {
+	case TokIdent:
+		p.next()
+		switch tok.Text {
+		case "true":
+			return &BoolLit{Span: tok.Span, Value: true}, nil
+		case "false":
+			return &BoolLit{Span: tok.Span, Value: false}, nil
+		case "None", "null":
+			return &NoneLit{Span: tok.Span}, nil
+		default:
+			return &IdentExpr{Span: tok.Span, Name: tok.Text}, nil
+		}
+	case TokString:
+		p.next()
+		return &StringLit{Span: tok.Span, Value: tok.Text}, nil
+	case TokInt:
+		p.next()
+		n, err := strconv.ParseInt(tok.Text, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid integer %q", tok.Span, tok.Text)
+		}
+		return &IntLit{Span: tok.Span, Value: n}, nil
+	case TokFloat:
+		p.next()
+		f, err := strconv.ParseFloat(tok.Text, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid float %q", tok.Span, tok.Text)
+		}
+		return &FloatLit{Span: tok.Span, Value: f}, nil
+	case TokLParen:
+		p.next()
+		p.skipNewlines()
+		inner, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		p.skipNewlines()
+		if p.peek().Kind != TokRParen {
+			return nil, fmt.Errorf("%s: expected ')' to close expression", p.peek().Span)
+		}
+		p.next()
+		return inner, nil
+	case TokLBracket:
+		return p.parseListLit()
+	case TokLBrace:
+		return p.parseRecordLit()
+	default:
+		return nil, fmt.Errorf("%s: unexpected token %q in expression", tok.Span, tok.Text)
+	}
+}
+
+func (p *parser) parseListLit() (Expr, error) {
+	lb := p.next()
+	p.skipNewlines()
+	var items []Expr
+	for p.peek().Kind != TokRBracket {
+		if p.peek().Kind == TokEOF {
+			return nil, fmt.Errorf("%s: unclosed '[' in list literal; add ']'", lb.Span)
+		}
+		item, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+		p.skipNewlines()
+		if p.peek().Kind == TokComma {
+			p.next()
+			p.skipNewlines()
+		} else if p.peek().Kind != TokRBracket {
+			return nil, fmt.Errorf("%s: expected ',' or ']' in list literal, got %q", p.peek().Span, p.peek().Text)
+		}
+	}
+	p.next()
+	return &ListLit{Span: lb.Span, Items: items}, nil
+}
+
+func (p *parser) parseRecordLit() (Expr, error) {
+	lb := p.next()
+	p.skipNewlines()
+	var entries []RecordEntry
+	for p.peek().Kind != TokRBrace {
+		if p.peek().Kind == TokEOF {
+			return nil, fmt.Errorf("%s: unclosed '{' in record literal; add '}'", lb.Span)
+		}
+		keyTok := p.peek()
+		if keyTok.Kind != TokIdent && keyTok.Kind != TokString {
+			return nil, fmt.Errorf("%s: expected field name in record literal, got %q", keyTok.Span, keyTok.Text)
+		}
+		p.next()
+		if p.peek().Kind != TokColon {
+			return nil, fmt.Errorf("%s: expected ':' after record key %q", p.peek().Span, keyTok.Text)
+		}
+		p.next()
+		p.skipNewlines()
+		valExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, RecordEntry{Key: keyTok.Text, Value: valExpr})
+		p.skipNewlines()
+		if p.peek().Kind == TokComma {
+			p.next()
+			p.skipNewlines()
+		} else if p.peek().Kind != TokRBrace {
+			return nil, fmt.Errorf("%s: expected ',' or '}' in record literal, got %q", p.peek().Span, p.peek().Text)
+		}
+	}
+	p.next()
+	return &RecordLit{Span: lb.Span, Entries: entries}, nil
+}
