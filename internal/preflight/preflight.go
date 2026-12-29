@@ -81,13 +81,16 @@ var validPipeVerbs = map[string]bool{
 	"tail":    true,
 	"head":    true,
 	"slice":   true,
-	"nl":      true,
-	"count":   true,
-	"grep":    true,
-	"sort":    true,
-	"json":    true,
-	"jsonl":   true,
-	"lines":   true,
+	"nl":       true,
+	"count":    true,
+	"count_by": true,
+	"grep":     true,
+	"sort":     true,
+	"json":     true,
+	"jsonl":    true,
+	"csv":      true,
+	"tsv":      true,
+	"lines":    true,
 	"unique":  true,
 	"reverse": true,
 	"emit":    true,
@@ -112,6 +115,7 @@ var pipeVerbHints = map[string]string{
 	"take":      "head",
 	"len":       "count",
 	"wc":        "count",
+	"group_by":  "count_by",
 	"uniq":      "unique",
 	"sed":       "slice",
 	"lines_of":  "lines",
@@ -739,6 +743,15 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 				}
 			}
 			curKind = val.KindInt
+		case "count_by":
+			if len(st.Args) > 1 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "count_by takes 0 arguments (for Lines/List) or 1 column name (for Table), e.g. `| count_by status`",
+				}
+			}
+			curKind = val.KindTable
 		case "select":
 			if len(st.Args) == 0 {
 				return "", &Diagnostic{
@@ -751,6 +764,15 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 		case "json":
 			curKind = val.KindJson
 		case "jsonl":
+			curKind = val.KindTable
+		case "csv", "tsv":
+			if len(st.Args) != 0 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: fmt.Sprintf("%s takes no arguments: `| %s`", st.Verb, st.Verb),
+				}
+			}
 			curKind = val.KindTable
 		case "lines":
 			curKind = val.KindLines
@@ -891,5 +913,5 @@ func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind
 }
 
 func validVerbList() string {
-	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "grep", "sort", "json", "jsonl", "lines", "unique", "reverse", "emit", "peek"}, ", ")
+	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "count_by", "grep", "sort", "json", "jsonl", "csv", "tsv", "lines", "unique", "reverse", "emit", "peek"}, ", ")
 }

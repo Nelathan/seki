@@ -840,3 +840,55 @@ t | emit
 		t.Fatalf("expected git in local.tools() output, got: %+v", res.Emits)
 	}
 }
+
+func TestCsvTsvAndCountBy(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	res := ev.EvalCell(ctx, `
+raw_csv = """
+id,service,ms
+007,auth,120
+008,api,45
+009,auth,310
+010,"billing,core",250
+"""
+tbl = raw_csv | csv
+slow = tbl | where ms > 100 | sort ms desc
+by_svc = tbl | count_by service
+slow | emit
+by_svc | emit
+
+raw_tsv = "k\tv\nalpha\t2\nbeta\t10\n"
+tsv_tbl = raw_tsv | tsv | where v > 5
+tsv_tbl | emit
+
+levels = ["warn", "err", "warn", "info", "err", "warn"]
+levels | count_by | emit
+`)
+	if res.Failure != nil {
+		t.Fatalf("csv/tsv/count_by failed: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 4 {
+		t.Fatalf("expected 4 emits, got %d", len(res.Emits))
+	}
+	// Leading-zero ID "007" stays String, quoted comma parses intact, numeric sort puts 310 first.
+	if !strings.Contains(res.Emits[0].Text, "009") || !strings.Contains(res.Emits[0].Text, "billing,core") || !strings.Contains(res.Emits[0].Text, "007") || strings.Contains(res.Emits[0].Text, "008") {
+		t.Fatalf("unexpected csv slow table: %q", res.Emits[0].Text)
+	}
+	if !strings.Contains(res.Emits[1].Text, "auth") || !strings.Contains(res.Emits[1].Text, "2") {
+		t.Fatalf("unexpected count_by table: %q", res.Emits[1].Text)
+	}
+	if !strings.Contains(res.Emits[2].Text, "beta") || strings.Contains(res.Emits[2].Text, "alpha") {
+		t.Fatalf("unexpected tsv table: %q", res.Emits[2].Text)
+	}
+	if !strings.Contains(res.Emits[3].Text, "warn") || !strings.Contains(res.Emits[3].Text, "3") {
+		t.Fatalf("unexpected list count_by: %q", res.Emits[3].Text)
+	}
+
+	// Preflight hint for group_by -> count_by.
+	h := ev.EvalCell(ctx, `tbl | group_by service`)
+	if h.Failure == nil || !strings.Contains(h.Failure.Error, `did you mean "count_by"`) {
+		t.Fatalf("expected count_by hint for group_by, got: %+v", h.Failure)
+	}
+}

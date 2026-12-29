@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -1617,6 +1618,61 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			return nil, val.EffectReadonly, nil, fmt.Errorf("count expects Lines, Table, or List, got %s", input.Kind())
 		}
 
+	case "count_by":
+		counts := make(map[string]int64)
+		keyCol := "value"
+		switch x := input.(type) {
+		case *val.TableVal:
+			if len(st.Args) != 1 {
+				return nil, val.EffectReadonly, nil, fmt.Errorf("count_by on Table requires a column name, e.g. `| count_by status`")
+			}
+			switch a := st.Args[0].Value.(type) {
+			case *lang.IdentExpr:
+				keyCol = a.Name
+			case *lang.StringLit:
+				keyCol = a.Value
+			default:
+				return nil, val.EffectReadonly, nil, fmt.Errorf("count_by expects a column name")
+			}
+			for _, r := range x.Rows {
+				counts[val.ScalarString(r[keyCol])]++
+			}
+		case *val.LinesVal:
+			keyCol = "line"
+			for _, l := range x.Lines {
+				counts[l]++
+			}
+		case *val.ListVal:
+			keyCol = "value"
+			for _, it := range x.Items {
+				counts[val.ScalarString(it)]++
+			}
+		default:
+			return nil, val.EffectReadonly, nil, fmt.Errorf("count_by expects Table, Lines, or List, got %s", input.Kind())
+		}
+		type kv struct {
+			k string
+			n int64
+		}
+		pairs := make([]kv, 0, len(counts))
+		for k, n := range counts {
+			pairs = append(pairs, kv{k: k, n: n})
+		}
+		sort.Slice(pairs, func(i, j int) bool {
+			if pairs[i].n != pairs[j].n {
+				return pairs[i].n > pairs[j].n
+			}
+			return pairs[i].k < pairs[j].k
+		})
+		rows := make([]map[string]val.Value, len(pairs))
+		for i, p := range pairs {
+			rows[i] = map[string]val.Value{
+				keyCol:  &val.StringVal{V: p.k},
+				"count": &val.IntVal{V: p.n},
+			}
+		}
+		return &val.TableVal{Columns: []string{keyCol, "count"}, Rows: rows}, val.EffectReadonly, nil, nil
+
 	case "grep":
 		v, _, _, _, _, err := ev.evalExpr(ctx, turn, step, st.Args[0].Value)
 		if err != nil {
@@ -1862,6 +1918,20 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		}
 		return val.FromJSONValue(parsed), val.EffectReadonly, nil, nil
 
+	case "csv":
+		tbl, err := parseDelimitedTable(string(input.Project()), ',')
+		if err != nil {
+			return nil, val.EffectReadonly, nil, fmt.Errorf("csv parse failed: %v", err)
+		}
+		return tbl, val.EffectReadonly, nil, nil
+
+	case "tsv":
+		tbl, err := parseDelimitedTable(string(input.Project()), '\t')
+		if err != nil {
+			return nil, val.EffectReadonly, nil, fmt.Errorf("tsv parse failed: %v", err)
+		}
+		return tbl, val.EffectReadonly, nil, nil
+
 	case "lines":
 		if lv, ok := input.(*val.ListVal); ok {
 			out := make([]string, len(lv.Items))
@@ -1926,6 +1996,65 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 	default:
 		return nil, val.EffectReadonly, nil, fmt.Errorf("unknown pipeline verb %q", st.Verb)
 	}
+}
+
+func parseDelimitedTable(raw string, comma rune) (*val.TableVal, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return &val.TableVal{}, nil
+	}
+	r := csv.NewReader(strings.NewReader(trimmed))
+	r.Comma = comma
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+	records, err := r.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return &val.TableVal{}, nil
+	}
+	cols := make([]string, len(records[0]))
+	for i, c := range records[0] {
+		cols[i] = strings.TrimSpace(c)
+	}
+	rows := make([]map[string]val.Value, 0, len(records)-1)
+	for _, rec := range records[1:] {
+		row := make(map[string]val.Value, len(cols))
+		for i, col := range cols {
+			cell := ""
+			if i < len(rec) {
+				cell = rec[i]
+			}
+			row[col] = parseCSVCell(cell)
+		}
+		rows = append(rows, row)
+	}
+	return &val.TableVal{Columns: cols, Rows: rows}, nil
+}
+
+func parseCSVCell(s string) val.Value {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return &val.StringVal{V: ""}
+	}
+	// Preserve leading-zero identifiers (e.g. "007", "0123") as strings.
+	digits := t
+	if digits[0] == '-' && len(digits) > 1 {
+		digits = digits[1:]
+	}
+	if len(digits) > 1 && digits[0] == '0' && digits[1] != '.' {
+		return &val.StringVal{V: s}
+	}
+	if iv, err := strconv.ParseInt(t, 10, 64); err == nil {
+		return &val.IntVal{V: iv}
+	}
+	if strings.ContainsAny(t, ".eE") {
+		if fv, err := strconv.ParseFloat(t, 64); err == nil {
+			return &val.FloatVal{V: fv}
+		}
+	}
+	return &val.StringVal{V: s}
 }
 
 func (ev *Evaluator) applyWhereShorthand(ctx context.Context, turn, step int, input val.Value, pred lang.Expr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
