@@ -58,15 +58,15 @@ type AgentCompleteParams struct {
 
 // Response is a newline-delimited JSON-RPC response.
 type Response struct {
-	OK              bool                     `json:"ok"`
-	Error           string                   `json:"error,omitempty"`
-	Turn            int                      `json:"turn,omitempty"`
-	Receipts        []string                 `json:"receipts,omitempty"`
-	Emits           []eval.EmitOutput        `json:"emits,omitempty"`
-	Compactions     []store.CompactionRecord `json:"compactions,omitempty"`
-	Spawns          []store.SpawnRequest     `json:"spawns,omitempty"`
-	Returned        bool                     `json:"returned,omitempty"`
-	ReturnStatus    string                   `json:"return_status,omitempty"`
+	OK                  bool                     `json:"ok"`
+	Error               string                   `json:"error,omitempty"`
+	Turn                int                      `json:"turn,omitempty"`
+	Receipts            []string                 `json:"receipts,omitempty"`
+	Emits               []eval.EmitOutput        `json:"emits,omitempty"`
+	Compactions         []store.CompactionRecord `json:"compactions,omitempty"`
+	Spawns              []store.SpawnRequest     `json:"spawns,omitempty"`
+	Returned            bool                     `json:"returned,omitempty"`
+	ReturnStatus        string                   `json:"return_status,omitempty"`
 	Notification        string                   `json:"notification,omitempty"`
 	AlreadyNotified     bool                     `json:"already_notified,omitempty"`
 	Irreversible        bool                     `json:"irreversible,omitempty"`

@@ -343,7 +343,7 @@ func (s *SessionStore) AppendTurn(source string, receipts, emits []string, errMs
 //     or 1 if none exist), leaving earlier summaries byte-identical.
 //   - fromTarget == "all": rolls up from turn 1.
 //   - fromTarget == "sN": starts at summary sN's FromTurn, rolling up sN..latest
-//     + subsequent turns while leaving earlier summaries untouched.
+//   - subsequent turns while leaving earlier summaries untouched.
 func (s *SessionStore) RecordCompaction(fromTarget string, currentTurn int, summary string) (CompactionRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
