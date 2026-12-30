@@ -21,14 +21,13 @@ stability**, **immutable data handles**, and **roll-forward failure salvage**.
   memory (L2) and return a one-line metadata receipt to active context (L1).
   Data enters L1 only through explicit, byte-capped `| emit` or `| peek` projections.
 - **Roll-Forward, Never Fake Rollback:** L2 handles are immutable; external
-  mutations are logged honestly (`@readonly`, `@compensable`, `@irreversible`)
-  in an append-only `effect_log`. When step `k` fails, handles `1..k-1` (plus
-  any non-zero command output) are salvaged so the agent rolls forward without
-  re-fetching completed work.
-- **Typed Capabilities Over Nested Quoting:** Local directories, multiplexed
-  SSH hosts, Proxmox containers, Docker containers, and background jobs compose
-  as session-bound handles (`ssh("pve").ct(104).docker("app")`) with zero shell
-  escaping layers.
+  mutations are recorded with declared effect classes (`@readonly`,
+  `@compensable`, `@irreversible`) in a session `effect_log`. When step `k`
+  fails, handles `1..k-1` (plus any non-zero command output) are salvaged so
+  the agent rolls forward without re-fetching completed work.
+- **Typed Capabilities Over Nested Quoting:** Local directories and background
+  jobs compose cleanly as handles; remote SSH, Proxmox CT, and Docker targets
+  (`ssh("pve").ct(104).docker("app")`) are wired and currently experimental.
 - **Agent-Gated DX:** The entire language fits in one ~2,000-token `seki guide`
   call. Every cell passes sub-second static preflight with single-fix
   diagnostics before any mutating statement executes.
@@ -113,31 +112,11 @@ and wires `@irreversible` confirmation prompts. See
 
 ## Status
 
-Runnable `v0.2` standalone Go core + `pi` client extension.
+Early `v0.2` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit` (expanding small nested `Record`/`List` structures and salvaging named bindings on cap overflow), Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic) + point-free `| map <callable>`, Tier 2 immutable named L2 recipes (`fn`), structured decoder constructors (`json`/`jsonl` with `NaN`/`Infinity` fallback, `csv`, `tsv`), typed pipelines (`where`, `grep` with context & origin line numbers, `nl` preserving slice offsets, `slice`, `select`, `sort`, `count`, `count_by`, `lines`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep` (with `{a,b}` brace expansion)/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), async trunk→branch sub-agents (`fork`, `creature`, `recall`, `return_parent`, `bail`, `@ro preview`, `Agent` `wait`/`status`/`export`/`salvage`/`transcript`) wired end-to-end in `pi` with mid-cell spawn streaming, persisted child JSONL transcripts, branch-delta token limits, deduplicated steering delivery, and `pi --resume` reconciliation.
-- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Live SSH/CT/Docker integration verification, trimming/tiering the `seki guide` token budget, and whether L3 ever needs indexing beyond full-log `search`/`zoom` + chapter summaries.
-
-### Head-to-Head Snapshot (`seki` vs. classic `pi` tools)
-
-Measured on `google/gemini-helium` across 3 tasks (`v0.2`, 6/6 verified passes):
-
-| Task | Mode | Turns | Tool Calls (Err) | KV Cache Hit | Wall Time | Cost |
-|---|---|---:|---:|---:|---:|---:|
-| 4,000-line log + 1,500-line JSONL triage | `seki` | 3 | 2 (0) | 32.6% | 8.2s | $0.021 |
-| | `classic` | 3 | 3 (0) | 18.5% | 7.8s | $0.019 |
-| Multi-file Go bugfix & test loop | `seki` | 4 | 3 (0) | 36.6% | 8.4s | $0.023 |
-| | `classic` | 5 | 7 (1) | 13.3% | 9.2s | $0.021 |
-| 25-file JSON config audit & batch edit | `seki` | 4 | 3 (0) | 33.9% | 10.2s | $0.025 |
-| | `classic` | 5 | 7 (0) | 31.5% | 8.1s | $0.027 |
-
-**Takeaway:** `seki` cuts tool calls by **53%** (8 vs. 17) with **0 errors**,
-uses fewer or equal turns on every task (11 vs. 13), and achieves higher
-KV-cache hit rates on every task (32.6%–36.6% vs. 13.3%–31.5%) at near-parity
-total cost ($0.069 vs. $0.067, and cheaper on the 25-file batch audit). On
-short 3–5 turn tasks, injecting the ~2,000-token `seki guide` still adds
-upfront prompt tokens relative to classic tools; `seki`'s token savings
-compound over longer multi-chapter sessions and large-output triage.
+- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles & named recipes (`fn`), typed pipelines & decoders (`json`, `jsonl`, `csv`, `tsv`), roll-forward failure salvage, disk-backed session persistence, L3 history & chapter compaction wired into `pi`, supervised background jobs, and async trunk→branch sub-agents.
+- **Experimental / in progress:** Remote `ssh`/`ct`/`docker` target parity, compaction edge cases, and durability/perf hardening tracked in [`docs/PLAN.md`](docs/PLAN.md).
+- **Benchmarks:** Early. On short 3–5 turn tasks `seki` costs about the same as classic tools once the ~2,000-token `seki guide` is included. Longer multi-chapter sessions (where L2 handle reuse across compaction is the actual thesis) are not yet benchmarked.
 
 ## Docs
 

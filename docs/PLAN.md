@@ -47,3 +47,19 @@ alone. Remove groups as they settle.
   Settled when re-running the Head-to-Head Snapshot shows Turn-1 `seki` prompt
   overhead back near ~1,300 tokens without increasing preflight/runtime error
   rates on live agent tasks.
+
+---
+
+## Group I. Effect Classes & Undo Semantics
+
+- **I1. Whether `@ro` / `@compensable` / `@irreversible` earn their syntax tax:**
+  On shell commands, `@ro` is self-declared by the model rather than enforced,
+  and `@compensable` `undo` strings are informational notes rather than
+  executable inverses. Options to evaluate after real multi-chapter sessions:
+  - Log declared `@ro` shell calls in `effect_log` too (tagged declared) so the
+    audit trail is complete even when the model mislabels a command.
+  - Back local `write`/`edit` `undo` with content-addressed pre-image blobs in
+    the existing `blobs/` store, making file undo real.
+  - Simplify `@compensable` to `@mutating` (or drop the `@ro` ceremony on shell
+    calls) if live sessions show models spend tokens on labels without gaining
+    safety or recovery value.
