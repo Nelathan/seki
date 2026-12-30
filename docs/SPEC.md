@@ -44,18 +44,19 @@ files: Table(25 rows: path, type, size) | exit=0 | 93us | @readonly
 Receipts include inline schema hints for `Table` columns, `Record` keys, and short `String` values (`<= 120 B`). Rebinding an existing handle name fails static preflight; handles are strictly immutable.
 
 ### Expressions & Failable Chaining
-* **Immutable pipelines (Nushell-style; both `| tail 20` and `| tail(20)` are accepted):**
+* **Structured decoders (constructors, not pipe verbs):** `json(x)`, `jsonl(x)` (standard JSON, with fallback normalizing bare `NaN`/`Infinity`/`-Infinity` tokens outside strings to `null`), `csv(x)`, and `tsv(x)` decode a single `Lines`, `String`, or `Blob` value into a `Record`, `Table`, or `List`. To decode a collection of files/lines, use `| map json` or `| map f => json(local.read(f.path))`.
+* **Immutable pipelines (both `| tail 20` and `| tail(20)` are accepted):**
   ```text
   h2 = h1 | where line contains "OOM" | tail 20
   h2 | emit
   ```
   Supported verbs:
   * `where <pred>` or `where x => <expr>` (shorthand like `line contains "OOM" && line not contains "debug"` or inline lambda; ops: `&&`, `||`, `!`, `+`, `-`, `*`, `/`, `contains`, `not contains`, `matches`, `not matches`, `==`, `!=`, `<`, `<=`, `>`, `>=`)
-  * `map x => <expr>` (transforms `Lines`, `Table`, or `List`; homogeneous `Record` results auto-promote to `Table`)
-  * `each x => <expr>` (per-item actions/commands; propagates committed effects and roll-forward salvage on failure)
+  * `map x => <expr>` or `map <callable>` (transforms `Lines`, `Table`, or `List` using an inline lambda, unary decoder like `| map json`, or 1-arg `fn` recipe; homogeneous `Record` results auto-promote to `Table`)
+  * `each x => <expr>` or `each <callable>` (per-item actions/commands; propagates committed effects and roll-forward salvage on failure)
   * `grep <regex> [numbered=true] [context=N] [before=N] [after=N]`
   * `nl` (1-based line numbers; preserves origin line numbers across `slice`/`[a:b]`/`head`/`tail`, as does `| grep ... numbered=true`), `head [N]`, `tail [N]`, `slice <start> [end]`
-  * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `json`, `jsonl` (standard JSON, with fallback normalizing bare `NaN`/`Infinity`/`-Infinity` tokens outside strings to `null`), `csv`, `tsv`, `lines`, `unique`, `reverse`
+  * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `lines`, `unique`, `reverse`
   * `peek [n]` (projects bounded preview to L1 and passes full value, exit metadata, and effect class through unchanged), `emit [max_bytes]` (projects full value up to `max_bytes` to L1, expanding small nested `Record`/`List` structures while keeping bulky handles as 1-line summaries, and passes through; bare `expr | emit` does not auto-bind an `hN` handle)
 * **Inline Lambdas & Named L2 Recipes (No Closures):**
   * Lambdas (`x => expr`) are inline-only inside `| map`, `| each`, and `| where`—never stored as L2 handle values.
@@ -156,7 +157,7 @@ Sub-agents follow a flat **trunk → branch** model (no nested sub-agents; shutt
 * **`fork(goal, inputs={}, timeout=5m, max_tokens=0)`** — Inherits trunk's exact L1 prefix (byte-identical system prompt + transcript up through the spawning `assistant` message, with a branch-specific `toolResult` handoff so trunk and branch diverge cleanly without fake user messages) plus a read-only clone of trunk's L2 handles and recipes (and any optional extra `inputs`).
 * **`creature(goal, model="", prompt="", inputs={}, timeout=5m, max_tokens=0)`** — Clean L1 slate, optional model selector and prompt addendum, and only the explicitly passed L2 `inputs={...}`.
 * **`recall(agent, message, inputs={}, model="", timeout=5m, max_tokens=0)`** — Spawns a fresh immutable `Agent` handle/ID continuing from a terminal agent's persisted `.jsonl` L1 transcript and cloned L2 handles (plus any new `inputs={...}`), keeping the prior `Agent` handle frozen forever.
-* **Isolation & Persistence:** Sibling branches never share mutable L2 state; all data transfer is immutable handle-passing. Every child L1 transcript is persisted under `~/.seki/sessions/<parent>/children/<id>.jsonl` (`a1.transcript`) so trunk can inspect derailed branches directly with `local.read(a1.transcript) | jsonl` and `recall` survives restarts. Sub-agents have full `seki` access, including `compact(...)` for their own context.
+* **Isolation & Persistence:** Sibling branches never share mutable L2 state; all data transfer is immutable handle-passing. Every child L1 transcript is persisted under `~/.seki/sessions/<parent>/children/<id>.jsonl` (`a1.transcript`) so trunk can inspect derailed branches directly with `jsonl(local.read(a1.transcript))` and `recall` survives restarts. Sub-agents have full `seki` access, including `compact(...)` for their own context.
 
 ### Inspecting & Waiting on `Agent` Handles
 * `a1.status()` → `Record(id, kind, status, narrative, transcript, tokens, duration)` (`@readonly`)

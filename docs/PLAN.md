@@ -28,3 +28,22 @@ alone. Remove groups as they settle.
   argv today, but need live end-to-end verification (including `ControlPersist`
   stdio behavior, remote `ls` schema parity with `Table(name, type, size, mode)`,
   and remote `grep`/`glob` compatibility inside minimal/Alpine containers).
+
+---
+
+## Group H. Guide Token Budget
+
+- **H1. Trim or tier `seki guide` back toward ~1,200–1,400 tokens:**
+  `seki guide` grew to ~8.7 KB (~2,000 tokens in `pi`, ~2,040 tokens over
+  classic tools on Turn 1) as sub-agents, stream combinators, and chapter
+  compaction landed in `v0.2`. On short 3–6 turn tasks this upfront prompt
+  overhead outweighs per-turn tool-call savings. Options to evaluate:
+  - Tighten wording and deduplicate examples in `internal/guide/guide.go` while
+    keeping a single self-contained guide (zero runtime changes, preserves 100%
+    prefix KV-cache stability).
+  - Split rare/advanced sections (e.g. sub-agent branches, remote target
+    composition, L3 compaction) into on-demand `seki guide <topic>` sub-pages
+    linked from a terse 1-line index in the default guide.
+  Settled when re-running the Head-to-Head Snapshot shows Turn-1 `seki` prompt
+  overhead back near ~1,300 tokens without increasing preflight/runtime error
+  rates on live agent tasks.

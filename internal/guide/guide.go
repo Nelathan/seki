@@ -25,6 +25,7 @@ To read data into L1, slice it in L2 and project left-to-right with | emit or | 
 ## 2. Core Types & Literals
 Blob | Lines | Table | Record | Json | Exit | RunningHandle | Agent | Target
 Scalars: String ("...", '...', multiline """...""" / '''...''', raw r"..." / r"""...""" / backtick), Int, Float, Bool (true/false), Duration (500ms, 30s, 2m, 1h), null, List [...], Record { k: v }
+Decoders (Lines/String/Blob -> Record/Table/List): json(x)  jsonl(x)  csv(x)  tsv(x)
 
 Field, index & slice access (0-based half-open; negative indices supported):
   rec.field   rec["key"]   lines[0]   lines[-1]   lines[10:30]   lines[-20:]   tbl[0:5]
@@ -77,8 +78,8 @@ Pipelines flow strictly left-to-right and never mutate the source handle:
 Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   where <pred> | where x => <expr>   shorthand (line contains "OOM" && line not contains "debug") or lambda
                                      ops: &&, ||, !, +, -, *, /, contains, not contains, matches, not matches, ==, !=, <, <=, >, >=
-  map x => <expr>                    transform each item (homogeneous Records auto-promote to Table)
-  each x => <expr>                   run per-item actions/commands (propagates effects & roll-forward salvage)
+  map x => <expr> | map <fn>         transform each item (lambda, decoder like "| map json", or 1-arg fn; homogeneous Records -> Table)
+  each x => <expr> | each <fn>       run per-item actions/commands (propagates effects & roll-forward salvage)
   grep <regex> [numbered=true] [context=N] [before=N] [after=N]
                                      filter Lines by Go regexp with optional line numbers and context
   nl                                 prefix Lines with 1-based line numbers (preserves origin across slices/tail)
@@ -87,7 +88,6 @@ Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   select col1, col2                  project Table columns
   sort [col] [desc]                  sort Lines, Table, or List
   count / count_by [col]             count items -> Int; frequency table sorted desc -> Table
-  json / jsonl / csv / tsv           parse structured text into Table/Record/List
   lines / unique / reverse           convert to Lines / deduplicate / reverse
   peek [N]                           project bounded preview (default N=5) to L1 AND pass full value through
                                      e.g. logs = @ro local.exec("...") | peek 5 keeps full logs in L2

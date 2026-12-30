@@ -29,7 +29,7 @@ stability**, **immutable data handles**, and **roll-forward failure salvage**.
   SSH hosts, Proxmox containers, Docker containers, and background jobs compose
   as session-bound handles (`ssh("pve").ct(104).docker("app")`) with zero shell
   escaping layers.
-- **Agent-Gated DX:** The entire language fits in one ~1,300-token `seki guide`
+- **Agent-Gated DX:** The entire language fits in one ~2,000-token `seki guide`
   call. Every cell passes sub-second static preflight with single-fix
   diagnostics before any mutating statement executes.
 
@@ -39,7 +39,7 @@ One cell searches a 1,500-line log, greps across Go files, runs a failing test
 suite without aborting, and projects only the relevant rows into L1:
 
 ```text
-logs  = local.read("logs/events.jsonl") | jsonl | where level != "INFO" | peek 5
+logs  = jsonl(local.read("logs/events.jsonl")) | where level != "INFO" | peek 5
 hits  = local.grep("ExpiresAt", path="pkg", glob="*.go")
 test1 = @ro local.exec("go test ./...", allow_fail=true, timeout=60s)
 
@@ -53,7 +53,7 @@ Only 1-line receipts and explicit `| peek` / `| emit` projections enter L1:
 logs: Table(2 rows: ts, level, service, msg) | exit=0 | 1ms | @readonly
 hits: Table(3 rows: path, line, text) | exit=0 | 70us | @readonly
 test1: Lines(7 lines, 273 B) | exit=1 | 140ms | @readonly
---- emit: peek: local.read(...) | jsonl | where level != "INFO" ---
+--- emit: peek: jsonl(...) | where level != "INFO" ---
 ...
 ```
 
@@ -76,7 +76,7 @@ Requires Go `>=1.24` (zero external dependencies).
 # Build and install
 go build -o ~/.local/bin/seki ./cmd/seki
 
-# Print the self-describing language & runtime guide (~1,300 tokens)
+# Print the self-describing language & runtime guide (~2,000 tokens)
 seki guide
 
 # Evaluate cells against a persistent session (auto-starts the daemon)
@@ -115,27 +115,29 @@ and wires `@irreversible` confirmation prompts. See
 
 Runnable `v0.2` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit` (expanding small nested `Record`/`List` structures and salvaging named bindings on cap overflow), Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic), Tier 2 immutable named L2 recipes (`fn`), typed pipelines (`where`, `grep` with context & origin line numbers, `nl` preserving slice offsets, `slice`, `select`, `sort`, `count`, `count_by`, `json`/`jsonl` with `NaN`/`Infinity` fallback, `csv`, `tsv`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep` (with `{a,b}` brace expansion)/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), async trunk→branch sub-agents (`fork`, `creature`, `recall`, `return_parent`, `bail`, `@ro preview`, `Agent` `wait`/`status`/`export`/`salvage`/`transcript`) wired end-to-end in `pi` with mid-cell spawn streaming, persisted child JSONL transcripts, branch-delta token limits, deduplicated steering delivery, and `pi --resume` reconciliation.
-- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Live SSH/CT/Docker integration verification and whether L3 ever needs indexing beyond full-log `search`/`zoom` + chapter summaries.
+- **Implemented:** Persistent daemon & CLI (`guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop`), expression runtime & static preflight, first-class `@ro`/`@compensable`/`@irreversible` prefix annotations, native duration literals (`500ms`, `30s`, `2m`), `null`, pre-bound `local`, symmetric `l2.*`/`l3.*` namespaces, immutable L2 handles with inline schema peeks & `| peek`/`| emit` (expanding small nested `Record`/`List` structures and salvaging named bindings on cap overflow), Tier 1 inline pipeline lambdas (`map`, `each`, `where` with `&&`/`||`/`!` and arithmetic) + point-free `| map <callable>`, Tier 2 immutable named L2 recipes (`fn`), structured decoder constructors (`json`/`jsonl` with `NaN`/`Infinity` fallback, `csv`, `tsv`), typed pipelines (`where`, `grep` with context & origin line numbers, `nl` preserving slice offsets, `slice`, `select`, `sort`, `count`, `count_by`, `lines`, `unique`, `reverse`), `?` fallback, roll-forward `FailureReceipt` salvage, `effect_log`, `.stdout`/`.stderr` stream views on `exec`/`run` handles, disk-backed session persistence with content-addressed blob spill & TTL eviction, L3 `zoom`/`search`/`summaries` + `s1`/`s2`-addressed chapter `compact(...)` wired to `pi` `context_edit` boundaries (`/seki-compact`), composable `local`/`ssh`/`ct`/`docker` targets with `cd`, `read`/`write`/`edit`/`ls`/`glob`/`grep` (with `{a,b}` brace expansion)/`tools`/`exec`/`run`, supervised `RunningHandle` (`status`, `inspect`, `tail`, `wait`, `wait_for`, `kill`) + concurrent stream combinators (`wait_all`, `wait_any`, `merge`), async trunk→branch sub-agents (`fork`, `creature`, `recall`, `return_parent`, `bail`, `@ro preview`, `Agent` `wait`/`status`/`export`/`salvage`/`transcript`) wired end-to-end in `pi` with mid-cell spawn streaming, persisted child JSONL transcripts, branch-delta token limits, deduplicated steering delivery, and `pi --resume` reconciliation.
+- **Open in [`docs/PLAN.md`](docs/PLAN.md):** Live SSH/CT/Docker integration verification, trimming/tiering the `seki guide` token budget, and whether L3 ever needs indexing beyond full-log `search`/`zoom` + chapter summaries.
 
 ### Head-to-Head Snapshot (`seki` vs. classic `pi` tools)
 
-Measured on `google/gemini-helium` across 3 tasks (6/6 verified passes):
+Measured on `google/gemini-helium` across 3 tasks (`v0.2`, 6/6 verified passes):
 
 | Task | Mode | Turns | Tool Calls (Err) | KV Cache Hit | Wall Time | Cost |
 |---|---|---:|---:|---:|---:|---:|
-| 4,000-line log + 1,500-line JSONL triage | `seki` | 3 | 2 (0) | 27.8% | 10.3s | $0.021 |
-| | `classic` | 3 | 3 (0) | 17.4% | 6.2s | $0.018 |
-| Multi-file Go bugfix & test loop | `seki` | 4 | 3 (0) | 27.8% | 8.8s | $0.022 |
-| | `classic` | 5 | 7 (1) | 13.5% | 12.7s | $0.022 |
-| 25-file JSON config audit & batch edit | `seki` | 8 | 7 (1) | 39.0% | 14.5s | $0.039 |
-| | `classic` | 6 | 11 (0) | 35.9% | 9.6s | $0.029 |
+| 4,000-line log + 1,500-line JSONL triage | `seki` | 3 | 2 (0) | 32.6% | 8.2s | $0.021 |
+| | `classic` | 3 | 3 (0) | 18.5% | 7.8s | $0.019 |
+| Multi-file Go bugfix & test loop | `seki` | 4 | 3 (0) | 36.6% | 8.4s | $0.023 |
+| | `classic` | 5 | 7 (1) | 13.3% | 9.2s | $0.021 |
+| 25-file JSON config audit & batch edit | `seki` | 4 | 3 (0) | 33.9% | 10.2s | $0.025 |
+| | `classic` | 5 | 7 (0) | 31.5% | 8.1s | $0.027 |
 
-**Takeaway:** `seki` cuts tool calls by **43%** (12 vs. 21) and achieves higher
-KV-cache hit rates on every task (and 31% faster wall time on the multi-file Go
-bugfix). On short 3–6 turn tasks, injecting the ~1,200-token `seki guide` adds
-upfront prompt tokens relative to classic tools; `seki`'s token savings compound
-over longer multi-chapter sessions and large-output triage.
+**Takeaway:** `seki` cuts tool calls by **53%** (8 vs. 17) with **0 errors**,
+uses fewer or equal turns on every task (11 vs. 13), and achieves higher
+KV-cache hit rates on every task (32.6%–36.6% vs. 13.3%–31.5%) at near-parity
+total cost ($0.069 vs. $0.067, and cheaper on the 25-file batch audit). On
+short 3–5 turn tasks, injecting the ~2,000-token `seki guide` still adds
+upfront prompt tokens relative to classic tools; `seki`'s token savings
+compound over longer multi-chapter sessions and large-output triage.
 
 ## Docs
 
