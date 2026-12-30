@@ -44,34 +44,19 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	buildBatchCompactionDrafts,
+	type CompactionDirective,
+	type QueuedCompaction,
+	SEKI_SUMMARY_ENTRY_TYPE,
+	type SummaryEntryRecord,
+} from "./seki_core.ts";
 
 const execFileAsync = promisify(execFile);
 
 interface EmitOutput {
 	label?: string;
 	text: string;
-}
-
-interface CompactionDirective {
-	id: string;
-	from_summary?: string;
-	from_turn: number;
-	to_turn: number;
-	summary: string;
-}
-
-interface QueuedCompaction extends CompactionDirective {
-	keepLastTurn?: boolean;
-	fromAll?: boolean;
-}
-
-interface SummaryEntryRecord {
-	id: string;
-	entryId: string;
-	from_summary?: string;
-	from_turn: number;
-	to_turn: number;
-	summary: string;
 }
 
 interface SpawnRequest {
@@ -160,11 +145,10 @@ const SEKI_PROMPT_GUIDELINES = [
 	"Use `seki` for all shell, file, search, and remote operations (`local` is pre-bound; prefix read-only execs with `@ro`).",
 	"Keep raw outputs in L2 handles; use `| peek` or slice with `| where`, `| grep`, `| head`, `| tail`, `| select`, `| count_by` before `| emit`.",
 	"On a FailureReceipt, inspect `salvaged_handles` and `effects_committed` and roll forward without re-running completed steps.",
-	"At chapter boundaries, call `compact(\"short summary\")` (or `compact(\"merged\", from=\"s2\")` to roll up prior summaries) while keeping raw turns searchable in L3.",
+	"At chapter boundaries, call `compact(\"short summary\")` (or `compact(\"merged\", from=\"s2\"|\"all\")` to roll up prior summaries); live L2 handle names are attached automatically and raw turns stay searchable in L3.",
 	"Use async `fork(...)`, `creature(..., inputs={...})`, and `recall(agent, msg, inputs={...})` to delegate work; returns arrive as steering notifications with L2 handles in `agent.export` / `agent.salvage`.",
 ];
 
-const SEKI_SUMMARY_ENTRY_TYPE = "seki_summary";
 const DEFAULT_CHILD_TIMEOUT_MS = 5 * 60 * 1000;
 const CHILD_TURN_SOFT_LIMIT = 58;
 const CHILD_TURN_HARD_LIMIT = 60;
@@ -354,13 +338,6 @@ function stripCommentsAndStrings(cell: string): string {
 function hasIrreversibleIntent(cell: string): boolean {
 	const cleaned = stripCommentsAndStrings(cell);
 	return /@irreversible\b/.test(cleaned) || /\.kill\s*\(/.test(cleaned);
-}
-
-function formatSummaryBanner(c: CompactionDirective): string {
-	const range = c.from_summary
-		? `${c.from_summary}..turn ${c.to_turn}`
-		: `turns ${c.from_turn}..${c.to_turn}`;
-	return `[seki summary ${c.id} (${range})]\n${c.summary}\n(Use l3.search(...) or l3.zoom(${c.from_turn}, ${c.to_turn}) if exact raw details are ever needed.)`;
 }
 
 function escapeSekiString(s: string): string {
@@ -623,152 +600,6 @@ function extractLastAssistantText(messages: readonly any[]): string {
 	return "";
 }
 
-/**
- * Resolve the active session entries covered by a chapter compaction and emit
- * pi-native `context_edit` drafts plus a persisted `seki_summary` marker.
- *
- * - Default (`from_summary` empty, `!fromAll`): starts strictly after the
- *   latest live summary entry so earlier summaries stay byte-identical for
- *   KV-cache prefix reuse.
- * - `from_summary` set (e.g. `"s2"`): starts AT that summary entry, rolling up
- *   `s2..sN` + subsequent turns into the new summary while leaving `s1` intact.
- * - `fromAll`: starts at the very first active message entry.
- */
-function isEditableEntry(e: ProjectedSessionEntry): boolean {
-	if (e.messages.length === 0) return false;
-	if (e.sourceEntry.type === "custom_message") return true;
-	if (e.sourceEntry.type === "message") {
-		const role = e.sourceEntry.message.role;
-		return role === "user" || role === "assistant" || role === "toolResult";
-	}
-	return false;
-}
-
-function buildCompactionDrafts(
-	contextEntries: ProjectedSessionEntry[],
-	directive: QueuedCompaction,
-	excludeEntryIds: Set<string>,
-	summaryEntryIds: Map<string, string>,
-	orderedSummaries: string[],
-): { drafts: SessionBoundaryDraft[]; summaryEntryId?: string } {
-	const candidates = contextEntries.filter(
-		(e) => isEditableEntry(e) && !excludeEntryIds.has(e.sourceEntry.id),
-	);
-	if (candidates.length === 0) {
-		return { drafts: [] };
-	}
-
-	// Optional tail preservation for user `/seki-compact`: keep the last real user
-	// message and its following assistant/toolResult entries intact.
-	let endExclusive = candidates.length;
-	let droppedCompactPromptId = "";
-	if (directive.keepLastTurn) {
-		let searchFrom = candidates.length - 1;
-		const lastMsg = candidates[searchFrom]?.messages[0];
-		if (
-			lastMsg &&
-			lastMsg.role === "user" &&
-			typeof lastMsg.content === "string" &&
-			lastMsg.content.startsWith("[seki-compact]")
-		) {
-			droppedCompactPromptId = candidates[searchFrom].sourceEntry.id;
-			searchFrom--;
-		}
-		for (let i = searchFrom; i >= 0; i--) {
-			const msg = candidates[i].messages[0];
-			if (msg && msg.role === "user") {
-				endExclusive = i;
-				break;
-			}
-		}
-	}
-	if (endExclusive <= 0) {
-		return { drafts: [] };
-	}
-
-	let startIdx = 0;
-	if (directive.fromAll || (directive.from_summary === "" && directive.from_turn === 1 && orderedSummaries.length > 0)) {
-		startIdx = 0;
-	} else if (directive.from_summary) {
-		const targetId = summaryEntryIds.get(directive.from_summary.toLowerCase());
-		if (targetId) {
-			const idx = candidates.findIndex((e) => e.sourceEntry.id === targetId);
-			if (idx >= 0) {
-				startIdx = idx;
-			}
-		}
-	} else if (orderedSummaries.length > 0) {
-		for (let i = orderedSummaries.length - 1; i >= 0; i--) {
-			const lastId = summaryEntryIds.get(orderedSummaries[i]);
-			if (!lastId) continue;
-			const idx = candidates.findIndex((e) => e.sourceEntry.id === lastId);
-			if (idx >= 0) {
-				startIdx = idx + 1;
-				break;
-			}
-		}
-	}
-
-	if (startIdx >= endExclusive) {
-		return { drafts: [] };
-	}
-
-	const slice = candidates.slice(startIdx, endExclusive);
-	const firstId = slice[0].sourceEntry.id;
-	const drafts: SessionBoundaryDraft[] = [
-		{
-			type: "context_edit",
-			targetId: firstId,
-			replacement: { content: formatSummaryBanner(directive) },
-		},
-	];
-	const droppedIds = new Set<string>();
-	for (let i = 1; i < slice.length; i++) {
-		const dropId = slice[i].sourceEntry.id;
-		droppedIds.add(dropId);
-		drafts.push({
-			type: "context_edit",
-			targetId: dropId,
-			replacement: null,
-		});
-	}
-	if (droppedCompactPromptId && !droppedIds.has(droppedCompactPromptId) && droppedCompactPromptId !== firstId) {
-		drafts.push({
-			type: "context_edit",
-			targetId: droppedCompactPromptId,
-			replacement: null,
-		});
-	}
-
-	const supersededIds = new Set<string>([firstId, ...droppedIds]);
-	for (let i = orderedSummaries.length - 1; i >= 0; i--) {
-		const sid = orderedSummaries[i];
-		const eid = summaryEntryIds.get(sid);
-		if (eid && supersededIds.has(eid)) {
-			orderedSummaries.splice(i, 1);
-		}
-	}
-	const normId = directive.id.toLowerCase();
-	summaryEntryIds.set(normId, firstId);
-	orderedSummaries.push(normId);
-
-	const rec: SummaryEntryRecord = {
-		id: directive.id,
-		entryId: firstId,
-		from_summary: directive.from_summary,
-		from_turn: directive.from_turn,
-		to_turn: directive.to_turn,
-		summary: directive.summary,
-	};
-	drafts.push({
-		type: "custom",
-		customType: SEKI_SUMMARY_ENTRY_TYPE,
-		data: rec,
-	});
-
-	return { drafts, summaryEntryId: firstId };
-}
-
 export default function sekiExtension(pi: ExtensionAPI) {
 	let cachedGuide = "";
 	let pureSekiMode = true;
@@ -940,19 +771,15 @@ export default function sekiExtension(pi: ExtensionAPI) {
 								event.messageEntryId,
 								...(event.toolResultEntryIds ?? []),
 							]);
-							const allDrafts: SessionBoundaryDraft[] = [];
-							for (const directive of batch) {
-								const { drafts } = buildCompactionDrafts(
-									event.context.contextEntries,
-									directive,
-									excludeIds,
-									childSummaries,
-									childOrderedSummaries,
-								);
-								if (drafts.length > 0) allDrafts.push(...drafts);
-							}
-							if (allDrafts.length > 0) {
-								return { entries: allDrafts };
+							const { drafts } = buildBatchCompactionDrafts(
+								event.context.contextEntries,
+								batch,
+								excludeIds,
+								childSummaries,
+								childOrderedSummaries,
+							);
+							if (drafts.length > 0) {
+								return { entries: drafts as SessionBoundaryDraft[] };
 							}
 						});
 					},
@@ -1265,26 +1092,17 @@ export default function sekiExtension(pi: ExtensionAPI) {
 			event.messageEntryId,
 			...(event.toolResultEntryIds ?? []),
 		]);
-		const allDrafts: SessionBoundaryDraft[] = [];
-		const applied: string[] = [];
-
-		for (const directive of batch) {
-			const { drafts } = buildCompactionDrafts(
-				event.context.contextEntries,
-				directive,
-				excludeIds,
-				summaryEntryIds,
-				orderedSummaries,
-			);
-			if (drafts.length > 0) {
-				allDrafts.push(...drafts);
-				applied.push(directive.id);
-			}
-		}
+		const { drafts: allDrafts, applied } = buildBatchCompactionDrafts(
+			event.context.contextEntries,
+			batch,
+			excludeIds,
+			summaryEntryIds,
+			orderedSummaries,
+		);
 
 		if (applied.length > 0) {
 			ctx.ui.setStatus("seki", `seki: compacted ${applied.join(", ")}`);
-			return { entries: allDrafts };
+			return { entries: allDrafts as SessionBoundaryDraft[] };
 		}
 	});
 
@@ -1332,7 +1150,7 @@ export default function sekiExtension(pi: ExtensionAPI) {
 				const fromArg = fromSummary
 					? `, from=${escapeSekiString(fromSummary)}`
 					: fromAll
-						? ", from=1"
+						? `, from="all"`
 						: "";
 				const cell = `compact(${escapeSekiString(manualSummary)}${fromArg})`;
 				const resp = await evalCell(sessionIdFor(ctx), cell, ctx.cwd || process.cwd());
@@ -1350,13 +1168,13 @@ export default function sekiExtension(pi: ExtensionAPI) {
 			}
 
 			const scopeDesc = fromAll
-				? "the entire conversation so far (pass `from=1`)"
+				? 'the entire conversation so far (pass `from="all"`)'
 				: fromSummary
 					? `starting from summary ${fromSummary} through the recent turns (pass \`from="${fromSummary}"\`)`
-					: "turns since the last chapter summary (call `compact(\"...\")` with no `from=`)";
+					: 'turns since the last chapter summary (call `compact("...")` with no `from=`)';
 			const prompt =
 				`[seki-compact] Compact ${scopeDesc} into a concise, high-signal chapter summary by calling \`seki\` with \`compact(...)\`. ` +
-				`Preserve key decisions, file paths, bound L2 handle names, and open issues; omit verbose logs (they stay in L3).`;
+				`Preserve key decisions, file paths, and open issues; surviving L2 handles are attached automatically and raw turns stay in L3.`;
 			pendingUserCompactOpts = { keepLastTurn: true, fromAll };
 			pi.sendUserMessage(prompt);
 		},
