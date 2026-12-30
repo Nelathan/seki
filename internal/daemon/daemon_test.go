@@ -127,7 +127,7 @@ dur = 45s
 fn last_line(x) {
   x | tail 1
 }
-c = compact(1, 1, "initial capture")
+c = compact("initial capture")
 `,
 	})
 	if err != nil || !r1.OK {

@@ -627,6 +627,11 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				}
 			}
 		}
+		if callee.Name == "compact" {
+			if err := checkCompactCall(step, call); err != nil {
+				return "", err
+			}
+		}
 		if callee.Name == "fork" || callee.Name == "creature" || callee.Name == "recall" {
 			if err := checkSubAgentCall(step, callee.Name, call); err != nil {
 				return "", err
@@ -1012,6 +1017,54 @@ func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind
 
 func validVerbList() string {
 	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "count_by", "grep", "sort", "lines", "unique", "reverse", "emit", "peek"}, ", ")
+}
+
+func checkCompactCall(step int, call *lang.CallExpr) error {
+	if len(call.Args) == 0 {
+		return &Diagnostic{
+			Step:    step,
+			Span:    call.Span,
+			Message: "compact() requires a summary string, e.g. compact(\"chapter done\") or compact(\"merged\", from=\"s2\")",
+		}
+	}
+	posCount := 0
+	for _, a := range call.Args {
+		if a.Name == "" {
+			posCount++
+			if posCount > 1 {
+				return &Diagnostic{
+					Step:    step,
+					Span:    a.Span,
+					Message: "explicit turn ranges are not supported; use compact(\"summary\") or compact(\"merged\", from=\"s2\"|\"all\")",
+				}
+			}
+			continue
+		}
+		switch a.Name {
+		case "summary":
+		case "from":
+			if _, ok := a.Value.(*lang.IntLit); ok {
+				return &Diagnostic{
+					Step:    step,
+					Span:    a.Span,
+					Message: "numeric turn ranges are not supported; pass a summary ID like from=\"s2\" or from=\"all\"",
+				}
+			}
+		case "to":
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: "compact to= is not supported (breaks KV-cache prefix); use compact(\"summary\") or compact(\"merged\", from=\"s2\"|\"all\")",
+			}
+		default:
+			return &Diagnostic{
+				Step:    step,
+				Span:    a.Span,
+				Message: fmt.Sprintf("unknown keyword argument %q on compact(); valid: summary=, from=", a.Name),
+			}
+		}
+	}
+	return nil
 }
 
 func checkSubAgentCall(step int, fn string, call *lang.CallExpr) error {

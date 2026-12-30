@@ -51,15 +51,28 @@ type TurnRecord struct {
 	Timestamp time.Time
 }
 
+// HandleSnapshot is a compact deterministic L2 handle/recipe entry captured
+// on a CompactionRecord so compacted banners show surviving L2 state without
+// requiring the model to transcribe handle names manually.
+type HandleSnapshot struct {
+	Name    string `json:"name"`
+	Summary string `json:"summary"`
+}
+
+const MaxCompactionHandles = 32
+
 // CompactionRecord records an explicit chapter-end compaction without
 // deleting the raw TurnRecords in L3.
 type CompactionRecord struct {
-	ID          string    `json:"id"`
-	FromSummary string    `json:"from_summary,omitempty"`
-	FromTurn    int       `json:"from_turn"`
-	ToTurn      int       `json:"to_turn"`
-	Summary     string    `json:"summary"`
-	Timestamp   time.Time `json:"timestamp"`
+	ID           string           `json:"id"`
+	FromSummary  string           `json:"from_summary,omitempty"`
+	FromAll      bool             `json:"from_all,omitempty"`
+	FromTurn     int              `json:"from_turn"`
+	ToTurn       int              `json:"to_turn"`
+	Summary      string           `json:"summary"`
+	Handles      []HandleSnapshot `json:"handles,omitempty"`
+	TotalHandles int              `json:"total_handles,omitempty"`
+	Timestamp    time.Time        `json:"timestamp"`
 }
 
 // SessionStore holds a single session's immutable L2 handles, append-only
@@ -279,25 +292,33 @@ func (s *SessionStore) AppendTurn(source string, receipts, emits []string, errMs
 	return rec
 }
 
-// RecordCompaction logs an explicit chapter/range compaction into L3 metadata
-// and assigns a sequential summary ID ("s1", "s2", ...).
+// RecordCompaction logs an explicit chapter compaction into L3 metadata,
+// assigns a sequential summary ID ("s1", "s2", ...), and captures a capped
+// deterministic snapshot of surviving L2 handles and recipes.
 //
-// Range defaults:
-//   - If fromSummary != "", the range starts at that summary's FromTurn (rolling up
-//     fromSummary..sN + subsequent turns into a new summary).
-//   - Else if fromTurn <= 0, the range starts strictly after the previous summary
-//     (last.ToTurn + 1, or 1 if none exist), keeping prior summaries untouched.
-//   - If toTurn <= 0, the range ends before currentTurn (currentTurn - 1).
-func (s *SessionStore) RecordCompaction(fromSummary string, fromTurn, toTurn, currentTurn int, summary string) (CompactionRecord, error) {
+// Range modes:
+//   - fromTarget == "": starts strictly after the latest summary (last.ToTurn+1,
+//     or 1 if none exist), leaving earlier summaries byte-identical.
+//   - fromTarget == "all": rolls up from turn 1.
+//   - fromTarget == "sN": starts at summary sN's FromTurn, rolling up sN..latest
+//     + subsequent turns while leaving earlier summaries untouched.
+func (s *SessionStore) RecordCompaction(fromTarget string, currentTurn int, summary string) (CompactionRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if fromSummary != "" {
+	var fromSummary string
+	var fromAll bool
+	var fromTurn int
+
+	if strings.EqualFold(fromTarget, "all") {
+		fromAll = true
+		fromTurn = 1
+	} else if fromTarget != "" {
 		found := false
 		var ids []string
 		for _, prev := range s.compactions {
 			ids = append(ids, prev.ID)
-			if strings.EqualFold(prev.ID, fromSummary) {
+			if strings.EqualFold(prev.ID, fromTarget) {
 				fromSummary = prev.ID
 				fromTurn = prev.FromTurn
 				found = true
@@ -306,9 +327,9 @@ func (s *SessionStore) RecordCompaction(fromSummary string, fromTurn, toTurn, cu
 		}
 		if !found {
 			if len(ids) == 0 {
-				return CompactionRecord{}, fmt.Errorf("unknown summary %q; no summaries exist yet (call compact(\"...\") without from=)", fromSummary)
+				return CompactionRecord{}, fmt.Errorf("unknown summary %q; no summaries exist yet (call compact(\"...\") without from=)", fromTarget)
 			}
-			return CompactionRecord{}, fmt.Errorf("unknown summary %q; available summaries: %s", fromSummary, strings.Join(ids, ", "))
+			return CompactionRecord{}, fmt.Errorf("unknown summary %q; available summaries: %s (or from=\"all\")", fromTarget, strings.Join(ids, ", "))
 		}
 	}
 
@@ -319,25 +340,55 @@ func (s *SessionStore) RecordCompaction(fromSummary string, fromTurn, toTurn, cu
 			fromTurn = 1
 		}
 	}
-	if toTurn <= 0 {
-		if currentTurn > 1 {
-			toTurn = currentTurn - 1
-		} else {
-			toTurn = 1
-		}
+	toTurn := 1
+	if currentTurn > 1 {
+		toTurn = currentTurn - 1
 	}
 	if toTurn < fromTurn {
 		toTurn = fromTurn
 	}
 
+	totalHandles := len(s.handleOrder) + len(s.recipeOrder)
+	var snaps []HandleSnapshot
+	if totalHandles > 0 {
+		capN := totalHandles
+		if capN > MaxCompactionHandles {
+			capN = MaxCompactionHandles
+		}
+		snaps = make([]HandleSnapshot, 0, capN)
+		for _, name := range s.handleOrder {
+			if len(snaps) >= MaxCompactionHandles {
+				break
+			}
+			h := s.handles[name]
+			snaps = append(snaps, HandleSnapshot{
+				Name:    h.Name,
+				Summary: h.Value.Summary(),
+			})
+		}
+		for _, name := range s.recipeOrder {
+			if len(snaps) >= MaxCompactionHandles {
+				break
+			}
+			r := s.recipes[name]
+			snaps = append(snaps, HandleSnapshot{
+				Name:    r.Name,
+				Summary: fmt.Sprintf("fn(%s)", strings.Join(r.Params, ", ")),
+			})
+		}
+	}
+
 	id := fmt.Sprintf("s%d", len(s.compactions)+1)
 	c := CompactionRecord{
-		ID:          id,
-		FromSummary: fromSummary,
-		FromTurn:    fromTurn,
-		ToTurn:      toTurn,
-		Summary:     summary,
-		Timestamp:   time.Now().UTC(),
+		ID:           id,
+		FromSummary:  fromSummary,
+		FromAll:      fromAll,
+		FromTurn:     fromTurn,
+		ToTurn:       toTurn,
+		Summary:      summary,
+		Handles:      snaps,
+		TotalHandles: totalHandles,
+		Timestamp:    time.Now().UTC(),
 	}
 	s.compactions = append(s.compactions, c)
 	return c, nil
@@ -347,7 +398,7 @@ func (s *SessionStore) RecordCompaction(fromSummary string, fromTurn, toTurn, cu
 func (s *SessionStore) ListSummaries() *val.TableVal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cols := []string{"id", "from_summary", "from_turn", "to_turn", "summary"}
+	cols := []string{"id", "from_summary", "from_turn", "to_turn", "handles", "summary"}
 	rows := make([]map[string]val.Value, 0, len(s.compactions))
 	for _, c := range s.compactions {
 		rows = append(rows, map[string]val.Value{
@@ -355,6 +406,7 @@ func (s *SessionStore) ListSummaries() *val.TableVal {
 			"from_summary": &val.StringVal{V: c.FromSummary},
 			"from_turn":    &val.IntVal{V: int64(c.FromTurn)},
 			"to_turn":      &val.IntVal{V: int64(c.ToTurn)},
+			"handles":      &val.IntVal{V: int64(c.TotalHandles)},
 			"summary":      &val.StringVal{V: c.Summary},
 		})
 	}
@@ -365,7 +417,7 @@ func (s *SessionStore) ListSummaries() *val.TableVal {
 func (s *SessionStore) ZoomL3(fromTurn, toTurn int) *val.TableVal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cols := []string{"turn", "source", "receipts", "error"}
+	cols := []string{"turn", "source", "receipts", "emits", "error"}
 	var rows []map[string]val.Value
 	for _, t := range s.turns {
 		if t.Turn >= fromTurn && (toTurn <= 0 || t.Turn <= toTurn) {
@@ -373,6 +425,7 @@ func (s *SessionStore) ZoomL3(fromTurn, toTurn int) *val.TableVal {
 				"turn":     &val.IntVal{V: int64(t.Turn)},
 				"source":   &val.StringVal{V: t.Source},
 				"receipts": &val.StringVal{V: strings.Join(t.Receipts, "; ")},
+				"emits":    &val.StringVal{V: strings.Join(t.Emits, "\n---\n")},
 				"error":    &val.StringVal{V: t.Error},
 			})
 		}
@@ -380,20 +433,27 @@ func (s *SessionStore) ZoomL3(fromTurn, toTurn int) *val.TableVal {
 	return &val.TableVal{Columns: cols, Rows: rows}
 }
 
-// SearchL3 searches L3 cold history for a case-insensitive substring match.
+// SearchL3 searches L3 cold history (source, receipts, emits, and errors) for
+// a case-insensitive substring match.
 func (s *SessionStore) SearchL3(pattern string) *val.TableVal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	needle := strings.ToLower(pattern)
-	cols := []string{"turn", "source", "receipts", "error"}
+	cols := []string{"turn", "source", "receipts", "emits", "error"}
 	var rows []map[string]val.Value
 	for _, t := range s.turns {
-		joined := strings.ToLower(t.Source + "\n" + strings.Join(t.Receipts, "\n") + "\n" + t.Error)
+		joined := strings.ToLower(
+			t.Source + "\n" +
+				strings.Join(t.Receipts, "\n") + "\n" +
+				strings.Join(t.Emits, "\n") + "\n" +
+				t.Error,
+		)
 		if strings.Contains(joined, needle) {
 			rows = append(rows, map[string]val.Value{
 				"turn":     &val.IntVal{V: int64(t.Turn)},
 				"source":   &val.StringVal{V: t.Source},
 				"receipts": &val.StringVal{V: strings.Join(t.Receipts, "; ")},
+				"emits":    &val.StringVal{V: strings.Join(t.Emits, "\n---\n")},
 				"error":    &val.StringVal{V: t.Error},
 			})
 		}

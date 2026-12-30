@@ -167,17 +167,43 @@ func TestL3SearchZoomAndCompact(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `a = @ro local.exec("echo alpha")`)
+	ev.EvalCell(ctx, `a = @ro local.exec("printf %s%s SEC RET") | emit`)
 	res := ev.EvalCell(ctx, `
-c = compact(1, 1, "ran alpha")
-hits = l3.search("alpha")
+c = compact("ran alpha")
+hits = l3.search("SECRET")
 hits | count | emit
+z = l3.zoom(1, 1)
+z[0].emits | emit
 `)
 	if res.Failure != nil {
 		t.Fatalf("unexpected failure: %s", res.Failure.Format())
 	}
-	if len(res.Emits) != 1 || res.Emits[0].Text != "1" {
-		t.Fatalf("expected 1 L3 search hit, got: %+v", res.Emits)
+	if len(res.Emits) != 2 || res.Emits[0].Text != "1" || res.Emits[1].Text != "SECRET" {
+		t.Fatalf("expected L3 search/zoom to include emits, got: %+v", res.Emits)
+	}
+}
+
+func TestCompactionSnapshotAndFailurePreservation(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	ev.EvalCell(ctx, `logs = @ro local.exec("echo hi")`)
+	res := ev.EvalCell(ctx, `compact("chapter one"); @ro local.exec("false")`)
+	if res.Failure == nil {
+		t.Fatalf("expected cell to fail on false")
+	}
+	if len(res.Compactions) != 1 {
+		t.Fatalf("expected committed compaction to survive later failure in same cell, got %+v", res.Compactions)
+	}
+	c := res.Compactions[0]
+	if c.ID != "s1" || c.TotalHandles != 1 || len(c.Handles) != 1 || c.Handles[0].Name != "logs" {
+		t.Fatalf("expected deterministic handle snapshot on CompactionRecord, got %+v", c)
+	}
+
+	// Explicit turn ranges are rejected at preflight.
+	badRange := ev.EvalCell(ctx, `compact("x", from=1, to=2)`)
+	if badRange.Failure == nil || !strings.Contains(badRange.Failure.Error, "not supported") {
+		t.Fatalf("expected explicit range to fail preflight, got %+v", badRange.Failure)
 	}
 }
 

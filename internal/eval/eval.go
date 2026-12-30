@@ -191,6 +191,18 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 	salvaged := make(map[string]string)
 	var committedEffects []store.EffectEntry
 
+	finalize := func(errMsg string) *CellResult {
+		// Always propagate committed compactions and spawns even when a later
+		// statement in the same cell fails or is interrupted so host L1 stays
+		// in sync with daemon L2/L3.
+		res.Compactions = append([]store.CompactionRecord(nil), ev.cellComp...)
+		res.Spawns = append([]store.SpawnRequest(nil), ev.cellSpawns...)
+		res.Returned = ev.cellReturned
+		res.ReturnStatus = ev.cellReturnStatus
+		ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), errMsg)
+		return res
+	}
+
 	for idx, stmt := range cell.Stmts {
 		step := idx + 1
 		if ctx.Err() != nil {
@@ -200,8 +212,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), res.Failure.Error)
-			return res
+			return finalize(res.Failure.Error)
 		}
 
 		start := time.Now()
@@ -214,8 +225,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 					SalvagedHandles:  salvaged,
 					EffectsCommitted: committedEffects,
 				}
-				ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
-				return res
+				return finalize(err.Error())
 			}
 			sig := fmt.Sprintf("fn(%s)", strings.Join(rec.Params, ", "))
 			salvaged[rec.Name] = sig
@@ -259,8 +269,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), errMsg)
-			return res
+			return finalize(errMsg)
 		}
 
 		if len(emitted) > 0 {
@@ -286,8 +295,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 				SalvagedHandles:  salvaged,
 				EffectsCommitted: committedEffects,
 			}
-			ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), err.Error())
-			return res
+			return finalize(err.Error())
 		}
 		if av, ok := v.(*val.AgentVal); ok && entry.Name != "" {
 			ev.Store.SetAgentHandleName(av.ID, entry.Name)
@@ -296,12 +304,7 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 		res.Receipts = append(res.Receipts, val.FormatReceipt(entry.Name, entry.Value, entry.Exit, entry.Duration, entry.Effect))
 	}
 
-	res.Compactions = append([]store.CompactionRecord(nil), ev.cellComp...)
-	res.Spawns = append([]store.SpawnRequest(nil), ev.cellSpawns...)
-	res.Returned = ev.cellReturned
-	res.ReturnStatus = ev.cellReturnStatus
-	ev.Store.AppendTurn(src, res.Receipts, emitTexts(res.Emits), "")
-	return res
+	return finalize("")
 }
 
 func emitTexts(emits []EmitOutput) []string {
@@ -798,64 +801,59 @@ func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.Ca
 			// Supported forms:
 			//   compact("summary")                            -> after last summary .. before current turn
 			//   compact("merged summary", from="s2")          -> from summary s2 .. before current turn
-			//   compact("summary", from=3, to=7)              -> explicit turn range
-			//   compact(1, 3, "summary")                      -> positional range form
-			var fromSummary string
-			var fromTurn, toTurn int
+			//   compact("full summary", from="all")           -> from turn 1 .. before current turn
+			if len(pos) > 1 {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("explicit turn ranges are not supported; use compact(\"summary\") or compact(\"merged\", from=\"s2\"|\"all\")")
+			}
+			if _, hasTo := kw["to"]; hasTo {
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact to= is not supported (breaks KV-cache prefix); use compact(\"summary\") or compact(\"merged\", from=\"s2\"|\"all\")")
+			}
+			var fromTarget string
 			var summary string
 
-			if len(pos) >= 3 {
-				fromI, ok1 := pos[0].(*val.IntVal)
-				toI, ok2 := pos[1].(*val.IntVal)
-				sumS, ok3 := pos[2].(*val.StringVal)
-				if !ok1 || !ok2 || !ok3 {
-					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(from_turn: Int, to_turn: Int, summary: String) argument type mismatch")
-				}
-				fromTurn = int(fromI.V)
-				toTurn = int(toI.V)
-				summary = sumS.V
-			} else if len(pos) >= 1 {
+			if len(pos) == 1 {
 				sumS, ok := pos[0].(*val.StringVal)
 				if !ok {
-					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|N], [to=N]) expects summary String first")
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|\"all\"]) expects summary String first")
 				}
 				summary = sumS.V
 			} else if sv, ok := kw["summary"]; ok {
 				summary = val.ScalarString(sv)
 			} else {
-				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|N], [to=N]) requires a summary string")
+				return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact(\"summary\", [from=\"s2\"|\"all\"]) requires a summary string")
 			}
 
 			if fv, ok := kw["from"]; ok {
-				switch x := fv.(type) {
-				case *val.StringVal:
-					fromSummary = x.V
-				case *val.IntVal:
-					fromTurn = int(x.V)
-				default:
-					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact from= must be a summary ID String (e.g. \"s2\") or turn Int, got %s", fv.Kind())
-				}
-			}
-			if tv, ok := kw["to"]; ok {
-				iv, ok := tv.(*val.IntVal)
+				sv, ok := fv.(*val.StringVal)
 				if !ok {
-					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact to= must be a turn Int, got %s", tv.Kind())
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("compact from= must be a summary ID String (e.g. \"s2\") or \"all\", got %s", fv.Kind())
 				}
-				toTurn = int(iv.V)
+				fromTarget = sv.V
 			}
 
-			rec, err := ev.Store.RecordCompaction(fromSummary, fromTurn, toTurn, turn, summary)
+			rec, err := ev.Store.RecordCompaction(fromTarget, turn, summary)
 			if err != nil {
 				return nil, nil, val.EffectReadonly, nil, effs, err
 			}
 			ev.cellComp = append(ev.cellComp, rec)
-			out := val.NewRecord([]string{"id", "from_summary", "from_turn", "to_turn", "summary"}, map[string]val.Value{
-				"id":           &val.StringVal{V: rec.ID},
-				"from_summary": &val.StringVal{V: rec.FromSummary},
-				"from_turn":    &val.IntVal{V: int64(rec.FromTurn)},
-				"to_turn":      &val.IntVal{V: int64(rec.ToTurn)},
-				"summary":      &val.StringVal{V: rec.Summary},
-			})
+			hOrder := make([]string, 0, len(rec.Handles))
+			hFields := make(map[string]val.Value, len(rec.Handles))
+			for _, h := range rec.Handles {
+				hOrder = append(hOrder, h.Name)
+				hFields[h.Name] = &val.StringVal{V: h.Summary}
+			}
+			out := val.NewRecord(
+				[]string{"id", "from_summary", "from_turn", "to_turn", "summary", "handles", "l3"},
+				map[string]val.Value{
+					"id":           &val.StringVal{V: rec.ID},
+					"from_summary": &val.StringVal{V: rec.FromSummary},
+					"from_turn":    &val.IntVal{V: int64(rec.FromTurn)},
+					"to_turn":      &val.IntVal{V: int64(rec.ToTurn)},
+					"summary":      &val.StringVal{V: rec.Summary},
+					"handles":      val.NewRecord(hOrder, hFields),
+					"l3":           &val.StringVal{V: fmt.Sprintf("l3.zoom(%d, %d) / l3.search(\"...\")", rec.FromTurn, rec.ToTurn)},
+				},
+			)
 			return out, nil, val.EffectReadonly, nil, effs, nil
 		case "wait_all":
 			if isAgentWaitArgs(pos) {
