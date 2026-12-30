@@ -99,6 +99,7 @@ type Evaluator struct {
 	OnSpawn          func(store.SpawnRequest) // optional hook for streaming mid-cell spawns to host
 	localChildren    map[string]*store.SessionStore // fallback when Sessions is nil (unit tests)
 	currentCwd       string
+	currentEnv       []string
 	currentBindName  string
 	env              []map[string]val.Value
 	whereRow         map[string]val.Value // active row fields during shorthand `where`
@@ -163,7 +164,18 @@ func (ev *Evaluator) EvalCell(ctx context.Context, src string) *CellResult {
 // a shared persistent daemon resolves relative paths and local() targets in the
 // caller's directory.
 func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *CellResult {
+	return ev.EvalCellWithOptions(ctx, src, cwd, nil)
+}
+
+// EvalCellWithOptions evaluates a cell with explicit caller working directory
+// and environment variables (forwarded per request so commands and local shell
+// preflight see the caller's PATH/virtualenv/credentials).
+func (ev *Evaluator) EvalCellWithOptions(ctx context.Context, src, cwd string, env []string) *CellResult {
 	ev.currentCwd = cwd
+	ev.currentEnv = env
+	if len(env) > 0 {
+		ctx = exec.WithEnv(ctx, env)
+	}
 	ev.cellComp = nil
 	ev.cellSpawns = nil
 	ev.cellReturned = false
@@ -178,7 +190,8 @@ func (ev *Evaluator) EvalCellWithCwd(ctx context.Context, src, cwd string) *Cell
 		return res
 	}
 
-	if err := preflight.Check(cell, ev.Store.MetaSnapshot(), ev.Store.RecipeArities()); err != nil {
+	localShells := exec.AvailableLocalShells(env)
+	if err := preflight.CheckWithOptions(cell, ev.Store.MetaSnapshot(), ev.Store.RecipeArities(), localShells); err != nil {
 		step := 1
 		if d, ok := err.(*preflight.Diagnostic); ok {
 			step = d.Step
@@ -1314,11 +1327,22 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			ex.Effect = cls
 		}
 		return ex, ex, cls, nil, effs, err
-	case "exec", "run":
+	case "sh", "bash", "zsh", "run":
 		if len(pos) < 1 {
 			return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("target.%s(cmd) requires a command string", method)
 		}
 		cmdStr := val.ScalarString(pos[0])
+		shell := method
+		if method == "run" {
+			shell = "sh"
+			if sv, ok := kw["shell"]; ok {
+				s := val.ScalarString(sv)
+				if s != "sh" && s != "bash" && s != "zsh" {
+					return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("invalid run shell=%q; use \"sh\", \"bash\", or \"zsh\"", s)
+				}
+				shell = s
+			}
+		}
 		timeout := 30 * time.Second
 		if method == "run" {
 			timeout = 0 // detach immediately unless timeout specified
@@ -1359,9 +1383,9 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 		var ex *val.ExitVal
 		var err error
 		if method == "run" {
-			v, ex, err = ev.Runner.Run(ctx, target, cmdStr, timeout, onTimeout, effect, allowFail)
+			v, ex, err = ev.Runner.RunShell(ctx, target, shell, cmdStr, timeout, onTimeout, effect, allowFail)
 		} else {
-			v, ex, err = ev.Runner.Exec(ctx, target, cmdStr, timeout, onTimeout, effect, allowFail)
+			v, ex, err = ev.Runner.ExecShell(ctx, target, shell, cmdStr, timeout, onTimeout, effect, allowFail)
 		}
 		return v, ex, effect, nil, effs, err
 	default:

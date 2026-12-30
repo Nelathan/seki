@@ -25,7 +25,7 @@ func TestPipelinesEmitAndImmutability(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-logs = local.exec("printf 'info ok\nerr OOM 1\ninfo ok\nerr OOM 2\nerr OOM 3\n'")
+logs = local.sh("printf 'info ok\nerr OOM 1\ninfo ok\nerr OOM 2\nerr OOM 3\n'")
 ooms = logs | where line contains "OOM" | tail 2
 n = ooms | count
 ooms | emit
@@ -41,7 +41,7 @@ ooms | emit
 	}
 	// Verify explicit @ro prefix opt-out works and stays out of effect_log.
 	beforeEff := len(ev.Store.ListEffects())
-	resRO := ev.EvalCell(ctx, `ro = @ro local.exec("echo hi")`)
+	resRO := ev.EvalCell(ctx, `ro = @ro local.sh("echo hi")`)
 	if resRO.Failure != nil || !strings.Contains(resRO.Receipts[0], "@readonly") {
 		t.Fatalf("expected @readonly opt-out, got: %+v %+v", resRO.Receipts, resRO.Failure)
 	}
@@ -56,7 +56,7 @@ ooms | emit
 	}
 
 	// Rebinding an immutable handle must fail preflight before execution.
-	res2 := ev.EvalCell(ctx, `logs = local.exec("echo nope")`)
+	res2 := ev.EvalCell(ctx, `logs = local.sh("echo nope")`)
 	if res2.Failure == nil || !strings.Contains(res2.Failure.Error, "immutable") {
 		t.Fatalf("expected immutability preflight error, got: %+v", res2.Failure)
 	}
@@ -167,7 +167,7 @@ func TestL3SearchZoomAndCompact(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `a = @ro local.exec("printf %s%s SEC RET") | emit`)
+	ev.EvalCell(ctx, `a = @ro local.sh("printf %s%s SEC RET") | emit`)
 	res := ev.EvalCell(ctx, `
 c = compact("ran alpha")
 hits = l3.search("SECRET")
@@ -187,8 +187,8 @@ func TestCompactionSnapshotAndFailurePreservation(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `logs = @ro local.exec("echo hi")`)
-	res := ev.EvalCell(ctx, `compact("chapter one"); @ro local.exec("false")`)
+	ev.EvalCell(ctx, `logs = @ro local.sh("echo hi")`)
+	res := ev.EvalCell(ctx, `compact("chapter one"); @ro local.sh("false")`)
 	if res.Failure == nil {
 		t.Fatalf("expected cell to fail on false")
 	}
@@ -237,7 +237,7 @@ func TestNonZeroExitSalvagesOutputAndTail(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-out = local.exec("echo line1; echo fatal boom >&2; exit 3")
+out = local.sh("echo line1; echo fatal boom >&2; exit 3")
 `)
 	if res.Failure == nil {
 		t.Fatalf("expected failure on exit 3")
@@ -260,7 +260,7 @@ func TestSlicingLineNumbersNotOpsAndPreflightKwargs(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-txt = @ro local.exec("printf 'alpha\nbeta\ngamma\ndelta\nepsilon\n'")
+txt = @ro local.sh("printf 'alpha\nbeta\ngamma\ndelta\nepsilon\n'")
 s1 = txt[1:3]
 s2 = txt | grep "gamma" numbered=true
 s3 = txt | where line not contains "a"
@@ -290,7 +290,7 @@ txt | head 2 | tail 1 | emit
 
 	// Legacy effect= kwarg must fail AT PREFLIGHT with prefix annotation guidance.
 	resBad := ev.EvalCell(ctx, `
-x = local.exec("echo nope", effect="@readonly")
+x = local.sh("echo nope", effect="@readonly")
 `)
 	if resBad.Failure == nil || !strings.Contains(resBad.Failure.Error, "preflight") || !strings.Contains(resBad.Failure.Error, "@ro") {
 		t.Fatalf("expected preflight prefix hint for effect=, got: %+v", resBad.Failure)
@@ -455,7 +455,7 @@ func TestTargetGrepAllowFailPipeContextJsonlWaitForAndHints(t *testing.T) {
 	res := ev.EvalCellWithCwd(ctx, `
 hits = local.grep("NEEDLE", glob="*.go")
 zero = local.grep("NO_SUCH_TOKEN")
-fail_ok = @ro local.exec("echo failed_test; exit 2", allow_fail=true)
+fail_ok = @ro local.sh("echo failed_test; exit 2", allow_fail=true)
 hits | emit
 zero | count | emit
 fail_ok | emit
@@ -478,11 +478,11 @@ fail_ok | emit
 
 	// Pipe grep context + jsonl + job.wait_for
 	res2 := ev.EvalCellWithCwd(ctx, `
-log = @ro local.exec("printf 'a\nERR1\nb\nc\nd\nERR2\ne\n'")
+log = @ro local.sh("printf 'a\nERR1\nb\nc\nd\nERR2\ne\n'")
 ctx_hits = log | grep "ERR" context=1 numbered=true
 ctx_hits | emit
 
-jl = @ro local.exec("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'")
+jl = @ro local.sh("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'")
 tbl = jsonl(jl) | where n > 2 | select name
 tbl | emit
 
@@ -663,7 +663,7 @@ func TestExecStdoutStderrViewsAndJobTailStream(t *testing.T) {
 	ctx := context.Background()
 
 	res := ev.EvalCell(ctx, `
-out = @ro local.exec("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2")
+out = @ro local.sh("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2")
 parsed = json(out.stdout)
 err_lines = out.stderr
 parsed | emit
@@ -718,7 +718,7 @@ func TestStructuralReceiptPeeksAndPeekBuiltin(t *testing.T) {
 tbl = local.ls(".")
 rec = { service: "billing", mem_mb: 2048 }
 short = "ready"
-logs = @ro local.exec("seq 1 20") | peek 2
+logs = @ro local.sh("seq 1 20") | peek 2
 logs | count | emit
 `, dir)
 	if res.Failure != nil {
@@ -790,9 +790,9 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 	ev := newTestEval(t)
 	ctx := context.Background()
 
-	ev.EvalCell(ctx, `a0 = @ro local.exec("echo zero")`) // turn 1
-	ev.EvalCell(ctx, `a = @ro local.exec("echo one")`)   // turn 2
-	ev.EvalCell(ctx, `b = @ro local.exec("echo two")`)   // turn 3
+	ev.EvalCell(ctx, `a0 = @ro local.sh("echo zero")`) // turn 1
+	ev.EvalCell(ctx, `a = @ro local.sh("echo one")`)   // turn 2
+	ev.EvalCell(ctx, `b = @ro local.sh("echo two")`)   // turn 3
 
 	// Turn 4: default compact("...") covers turns 1..3 -> s1.
 	c1 := ev.EvalCell(ctx, `s1 = compact("chapter 1 done"); s1 | emit`)
@@ -803,7 +803,7 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 		t.Fatalf("unexpected s1 record: %+v", c1.Compactions[0])
 	}
 
-	ev.EvalCell(ctx, `c = @ro local.exec("echo three")`) // turn 5
+	ev.EvalCell(ctx, `c = @ro local.sh("echo three")`) // turn 5
 
 	// Turn 6: default compact("...") starts strictly after s1 (turns 4..5) -> s2.
 	c2 := ev.EvalCell(ctx, `s2 = compact("chapter 2 done")`)
@@ -814,7 +814,7 @@ func TestChapterCompactionSummaryIDsAndRollup(t *testing.T) {
 		t.Fatalf("unexpected s2 record: %+v", c2.Compactions[0])
 	}
 
-	ev.EvalCell(ctx, `d = @ro local.exec("echo four")`) // turn 7
+	ev.EvalCell(ctx, `d = @ro local.sh("echo four")`) // turn 7
 
 	// Turn 8: compact("...", from="s2") rolls up s2..before turn 8 (turns 4..7) -> s3, keeping s1 untouched.
 	c3 := ev.EvalCell(ctx, `s3 = compact("chapters 2+3 rolled up", from="s2"); l3.summaries() | emit`)
@@ -1042,8 +1042,8 @@ via_lambda = files | map f => json(local.read(f.path)) | where mem > 2048 | sort
 via_pointfree = files | map f => local.read(f.path) | map json | where mem > 2048 | sort mem desc | emit
 fn get_name(r) { r.name }
 names = via_pointfree | map get_name | lines | emit
-exec_ro = json(@ro local.exec("echo '{\"v\":42}'")) | emit
-exec_ro2 = @ro json(local.exec("echo '{\"v\":99}'")) | emit
+exec_ro = json(@ro local.sh("echo '{\"v\":42}'")) | emit
+exec_ro2 = @ro json(local.sh("echo '{\"v\":99}'")) | emit
 `, dir)
 	if res.Failure != nil {
 		t.Fatalf("constructor + map callable cell failed: %s", res.Failure.Format())
@@ -1061,7 +1061,7 @@ exec_ro2 = @ro json(local.exec("echo '{\"v\":99}'")) | emit
 		t.Fatalf("unexpected exec json outputs: %q / %q", res.Emits[3].Text, res.Emits[4].Text)
 	}
 	if len(ev.Store.ListEffects()) != 0 {
-		t.Fatalf("expected 0 committed effects for @ro json(local.exec(...)), got %d", len(ev.Store.ListEffects()))
+		t.Fatalf("expected 0 committed effects for @ro json(local.sh(...)), got %d", len(ev.Store.ListEffects()))
 	}
 
 	// 2. Preflight single-fix diagnostics for removed pipe verbs and type mismatches.
@@ -1081,5 +1081,32 @@ exec_ro2 = @ro json(local.exec("echo '{\"v\":99}'")) | emit
 		if got.Failure == nil || !strings.Contains(got.Failure.Error, tc.want) {
 			t.Fatalf("for %q expected error containing %q, got: %+v", tc.code, tc.want, got.Failure)
 		}
+	}
+}
+
+func TestExplicitShellMethodsAndPreflight(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	// local.bash supports bashisms like [[ ... ]].
+	resBash := ev.EvalCell(ctx, `@ro local.bash("[[ 2 -gt 1 ]] && echo bash_ok") | emit`)
+	if resBash.Failure != nil || len(resBash.Emits) != 1 || resBash.Emits[0].Text != "bash_ok" {
+		t.Fatalf("expected bash_ok, got failure=%+v emits=%+v", resBash.Failure, resBash.Emits)
+	}
+
+	// local.exec hints the explicit shell methods.
+	resExec := ev.EvalCell(ctx, `local.exec("echo hi")`)
+	if resExec.Failure == nil || !strings.Contains(resExec.Failure.Error, "sh(...), bash(...), or zsh(...)") {
+		t.Fatalf("expected exec hint, got: %+v", resExec.Failure)
+	}
+
+	// Preflight rejects an uninstalled shell using the caller's PATH.
+	binOnlySh := t.TempDir()
+	if err := os.Symlink("/bin/sh", filepath.Join(binOnlySh, "sh")); err != nil {
+		t.Fatal(err)
+	}
+	resMissing := ev.EvalCellWithOptions(ctx, `@ro local.zsh("echo nope")`, "", []string{"PATH=" + binOnlySh})
+	if resMissing.Failure == nil || !strings.Contains(resMissing.Failure.Error, `shell "zsh" is not installed on local; available shells: sh`) {
+		t.Fatalf("expected preflight unavailable shell diagnostic, got: %+v", resMissing.Failure)
 	}
 }

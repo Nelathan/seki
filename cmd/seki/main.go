@@ -138,6 +138,7 @@ func runEval(args []string) {
 		Session: *session,
 		Cell:    cell,
 		Cwd:     *cwd,
+		Env:     os.Environ(),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "seki eval: %v\n", err)

@@ -37,7 +37,7 @@ func TestDaemonPersistentL2AcrossCalls(t *testing.T) {
 	r1, err := daemon.Send(sock, daemon.Request{
 		Method:  "eval",
 		Session: "s1",
-		Cell:    `x = local.exec("printf 'a\nb\nc\n'")`,
+		Cell:    `x = local.sh("printf 'a\nb\nc\n'")`,
 	})
 	if err != nil || !r1.OK {
 		t.Fatalf("turn 1 failed: err=%v resp=%+v", err, r1)
@@ -122,7 +122,7 @@ func TestDaemonRestartPersistenceSpillAndTTL(t *testing.T) {
 		Method:  "eval",
 		Session: "persist-1",
 		Cell: `
-big = @ro local.exec("seq 1 60; echo warn_from_stderr >&2")
+big = @ro local.sh("seq 1 60; echo warn_from_stderr >&2")
 dur = 45s
 fn last_line(x) {
   x | tail 1
@@ -289,7 +289,7 @@ func TestClientDisconnectCancelsActiveCommand(t *testing.T) {
 	_, err := daemon.SendContext(reqCtx, sock, daemon.Request{
 		Method:  "eval",
 		Session: "cancel-test",
-		Cell:    `a = @ro local.exec("echo kept"); b = @ro local.exec("sleep 10")`,
+		Cell:    `a = @ro local.sh("echo kept"); b = @ro local.sh("sleep 10")`,
 	})
 	if err == nil {
 		t.Fatalf("expected canceled request error")
@@ -371,7 +371,7 @@ func TestSessionNamesDoNotCollideAndCorruptSnapshotWarnsAndPersists(t *testing.T
 	if r, err := daemon.Send(sock, daemon.Request{
 		Method:  "eval",
 		Session: "partial-recover",
-		Cell:    `good = "still_here"; spilled = @ro local.exec("seq 1 80")`,
+		Cell:    `good = "still_here"; spilled = @ro local.sh("seq 1 80")`,
 	}); err != nil || !r.OK {
 		t.Fatalf("partial-recover setup failed: err=%v resp=%+v", err, r)
 	}
@@ -447,12 +447,12 @@ func TestASTIrreversibleCheckHandlesStringsAndRecipes(t *testing.T) {
 		cell string
 		want bool
 	}{
-		{"hash inside string before kill", `local.exec("echo #1"); j.kill()`, true},
+		{"hash inside string before kill", `local.sh("echo #1"); j.kill()`, true},
 		{"recipe calling kill", `nuke(j)`, true},
-		{"explicit @irreversible", `@irreversible local.exec("rm -rf /tmp/x")`, true},
+		{"explicit @irreversible", `@irreversible local.sh("rm -rf /tmp/x")`, true},
 		{"grep searching for @irreversible literal", `local.grep("@irreversible")`, false},
 		{"comment mentioning .kill()", "# do not call j.kill()\nlocal.ls()", false},
-		{"defining recipe without calling it", `fn killer(x) { @irreversible local.exec(x) }`, false},
+		{"defining recipe without calling it", `fn killer(x) { @irreversible local.sh(x) }`, false},
 	}
 
 	for _, tc := range cases {
@@ -467,6 +467,30 @@ func TestASTIrreversibleCheckHandlesStringsAndRecipes(t *testing.T) {
 		if resp.Irreversible != tc.want {
 			t.Fatalf("%s: got irreversible=%v (reasons=%v), want %v", tc.name, resp.Irreversible, resp.IrreversibleReasons, tc.want)
 		}
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	<-errCh
+}
+
+func TestPerRequestEnvForwarding(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "d.sock")
+	cancel, errCh := startTestDaemon(t, sock, dir, 0)
+	defer cancel()
+
+	// Forward a caller-only env var that was never set on the daemon process.
+	env := append(os.Environ(), "SEKI_CALLER_TOKEN=from_client_42")
+	resp, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "env-test",
+		Cell:    `@ro local.sh("printf %s \"$SEKI_CALLER_TOKEN\"") | emit`,
+		Env:     env,
+	})
+	if err != nil || !resp.OK || len(resp.Emits) != 1 || resp.Emits[0].Text != "from_client_42" {
+		t.Fatalf("expected forwarded env var from_client_42, got err=%v resp=%+v", err, resp)
 	}
 
 	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {

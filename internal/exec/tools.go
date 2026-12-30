@@ -3,17 +3,25 @@ package exec
 import (
 	"context"
 	"fmt"
+	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Nelathan/seki/internal/val"
 )
 
-// CuratedTools lists high-leverage CLI binaries probed by `t.tools()` and
-// `seki tools --brief`. Uses `ast-grep` explicitly so Linux shadow-utils
-// `/usr/bin/sg` never triggers a false positive.
+// SupportedShells are the explicit target shell methods (`t.sh`, `t.bash`, `t.zsh`).
+var SupportedShells = []string{"sh", "bash", "zsh"}
+
+// CuratedTools lists high-leverage CLI binaries (and shells) probed by
+// `t.tools()` and `seki tools --brief`. Uses `ast-grep` explicitly so Linux
+// shadow-utils `/usr/bin/sg` never triggers a false positive.
 var CuratedTools = []string{
+	"sh",
+	"bash",
+	"zsh",
 	"rg",
 	"fd",
 	"jq",
@@ -40,11 +48,57 @@ type ToolInfo struct {
 	Path string
 }
 
+// lookPathInEnv resolves a binary name using PATH from env (falling back to the
+// process environment when env is nil).
+func lookPathInEnv(name string, env []string) (string, bool) {
+	if env == nil {
+		p, err := osexec.LookPath(name)
+		return p, err == nil
+	}
+	pathVal := ""
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal = kv[len("PATH="):]
+			break
+		}
+	}
+	if pathVal == "" {
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, name)
+		info, err := os.Stat(cand)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// AvailableLocalShells returns the subset of SupportedShells present in env's PATH.
+func AvailableLocalShells(env []string) []string {
+	var out []string
+	for _, sh := range SupportedShells {
+		if _, ok := lookPathInEnv(sh, env); ok {
+			out = append(out, sh)
+		}
+	}
+	return out
+}
+
 // ProbeLocalTools checks CuratedTools against the local PATH without spawning a shell.
 func ProbeLocalTools() []ToolInfo {
+	return ProbeLocalToolsInEnv(nil)
+}
+
+// ProbeLocalToolsInEnv checks CuratedTools against env's PATH without spawning a shell.
+func ProbeLocalToolsInEnv(env []string) []ToolInfo {
 	out := make([]ToolInfo, 0, len(CuratedTools))
 	for _, name := range CuratedTools {
-		if p, err := osexec.LookPath(name); err == nil {
+		if p, ok := lookPathInEnv(name, env); ok {
 			out = append(out, ToolInfo{Name: name, Path: p})
 		}
 	}
@@ -81,7 +135,7 @@ func toolsTable(tools []ToolInfo) *val.TableVal {
 func (r *Runner) Tools(ctx context.Context, target *val.TargetVal) (*val.TableVal, *val.ExitVal, error) {
 	start := time.Now()
 	if target.IsPureLocal() {
-		tbl := toolsTable(ProbeLocalTools())
+		tbl := toolsTable(ProbeLocalToolsInEnv(envFromContext(ctx)))
 		return tbl, &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectReadonly}, nil
 	}
 

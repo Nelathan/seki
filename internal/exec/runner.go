@@ -229,13 +229,48 @@ func resolveLocalPath(t *val.TargetVal, p string) string {
 	return filepath.Join(t.WorkDir, p)
 }
 
+type envCtxKey struct{}
+
+// WithEnv attaches a caller environment slice ("KEY=VALUE") to ctx so local
+// commands and SSH invocations inherit the caller's PATH/credentials rather
+// than whoever originally started the daemon.
+func WithEnv(ctx context.Context, env []string) context.Context {
+	if len(env) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, envCtxKey{}, env)
+}
+
+func envFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	if env, ok := ctx.Value(envCtxKey{}).([]string); ok && len(env) > 0 {
+		return env
+	}
+	return nil
+}
+
 // buildCommand constructs an *exec.Cmd across local/ssh/ct/docker hops without
 // nested shell quoting.
-func (r *Runner) buildCommand(ctx context.Context, t *val.TargetVal, shellCmd string) *exec.Cmd {
+func (r *Runner) buildCommand(ctx context.Context, t *val.TargetVal, shell, shellCmd string) *exec.Cmd {
+	if shell == "" {
+		shell = "sh"
+	}
+	callerEnv := envFromContext(ctx)
 	if r.isPureLocal(t) {
-		cmd := exec.CommandContext(ctx, "sh", "-c", shellCmd)
+		shellBin := shell
+		if callerEnv != nil {
+			if p, ok := lookPathInEnv(shell, callerEnv); ok {
+				shellBin = p
+			}
+		}
+		cmd := exec.CommandContext(ctx, shellBin, "-c", shellCmd)
 		if t.WorkDir != "" {
 			cmd.Dir = t.WorkDir
+		}
+		if callerEnv != nil {
+			cmd.Env = callerEnv
 		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd
@@ -264,7 +299,7 @@ func (r *Runner) buildCommand(ctx context.Context, t *val.TargetVal, shellCmd st
 			argv = append(argv, "docker", "exec", "-i", hop.Arg)
 		}
 	}
-	argv = append(argv, "sh", "-c", shellCmd)
+	argv = append(argv, shell, "-c", shellCmd)
 
 	var cmd *exec.Cmd
 	if sshHost != "" {
@@ -282,9 +317,24 @@ func (r *Runner) buildCommand(ctx context.Context, t *val.TargetVal, shellCmd st
 			sshHost,
 			strings.Join(quoted, " "),
 		}
-		cmd = exec.CommandContext(ctx, "ssh", sshArgs...)
+		sshBin := "ssh"
+		if callerEnv != nil {
+			if p, ok := lookPathInEnv("ssh", callerEnv); ok {
+				sshBin = p
+			}
+		}
+		cmd = exec.CommandContext(ctx, sshBin, sshArgs...)
 	} else {
-		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+		bin := argv[0]
+		if callerEnv != nil {
+			if p, ok := lookPathInEnv(bin, callerEnv); ok {
+				bin = p
+			}
+		}
+		cmd = exec.CommandContext(ctx, bin, argv[1:]...)
+	}
+	if callerEnv != nil {
+		cmd.Env = callerEnv
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
@@ -295,9 +345,12 @@ func shellQuote(s string) string {
 }
 
 // startJob launches a command in its own process group and registers it in Runner.
-func (r *Runner) startJob(target *val.TargetVal, shellCmd string, keepChunks bool) (*Job, error) {
+func (r *Runner) startJob(env []string, target *val.TargetVal, shell, shellCmd string, keepChunks bool) (*Job, error) {
 	jobCtx, cancel := context.WithCancel(context.Background())
-	cmd := r.buildCommand(jobCtx, target, shellCmd)
+	if len(env) > 0 {
+		jobCtx = WithEnv(jobCtx, env)
+	}
+	cmd := r.buildCommand(jobCtx, target, shell, shellCmd)
 
 	r.mu.Lock()
 	r.nextJobID++
@@ -371,12 +424,18 @@ func (r *Runner) killJob(job *Job, status string) {
 	job.cancel()
 }
 
-// Exec runs a command on target. If timeout expires and onTimeout=="detach",
-// returns a live RunningHandleVal; if "kill", kills the process group and
-// returns partial LinesVal + ExitVal(timed_out). When allowFail is true,
-// non-zero exits return (LinesVal, ExitVal, nil) without halting the cell.
+// Exec runs a command under `sh` on target.
 func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
-	job, err := r.startJob(target, shellCmd, onTimeout == "detach")
+	return r.ExecShell(ctx, target, "sh", shellCmd, timeout, onTimeout, effect, allowFail)
+}
+
+// ExecShell runs a command under an explicit shell ("sh", "bash", or "zsh") on
+// target. If timeout expires and onTimeout=="detach", returns a live
+// RunningHandleVal; if "kill", kills the process group and returns partial
+// LinesVal + ExitVal(timed_out). When allowFail is true, non-zero exits return
+// (LinesVal, ExitVal, nil) without halting the cell.
+func (r *Runner) ExecShell(ctx context.Context, target *val.TargetVal, shell, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
+	job, err := r.startJob(envFromContext(ctx), target, shell, shellCmd, onTimeout == "detach")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -431,11 +490,17 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 	}
 }
 
-// Run launches a background/timeout-controlled job and returns a RunningHandleVal
-// (or LinesVal if it finishes within timeout when timeout > 0).
+// Run launches a background/timeout-controlled job under `sh`.
 func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
+	return r.RunShell(ctx, target, "sh", shellCmd, timeout, onTimeout, effect, allowFail)
+}
+
+// RunShell launches a background/timeout-controlled job under an explicit shell
+// ("sh", "bash", or "zsh") and returns a RunningHandleVal (or LinesVal if it
+// finishes within timeout when timeout > 0).
+func (r *Runner) RunShell(ctx context.Context, target *val.TargetVal, shell, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
 	if timeout <= 0 {
-		job, err := r.startJob(target, shellCmd, true)
+		job, err := r.startJob(envFromContext(ctx), target, shell, shellCmd, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -447,7 +512,7 @@ func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string
 		}
 		return rh, &val.ExitVal{Code: 0, Duration: 0, Effect: effect}, nil
 	}
-	return r.Exec(ctx, target, shellCmd, timeout, onTimeout, effect, allowFail)
+	return r.ExecShell(ctx, target, shell, shellCmd, timeout, onTimeout, effect, allowFail)
 }
 
 func (r *Runner) getJob(id string) (*Job, error) {
@@ -968,7 +1033,7 @@ func (r *Runner) runRemoteStdout(ctx context.Context, target *val.TargetVal, she
 		runCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd := r.buildCommand(runCtx, target, shellCmd)
+	cmd := r.buildCommand(runCtx, target, "sh", shellCmd)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -1235,7 +1300,7 @@ func (r *Runner) Write(ctx context.Context, target *val.TargetVal, path, content
 	if dryRun {
 		return &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectReadonly}, undo, nil
 	}
-	cmd := r.buildCommand(ctx, target, "cat > "+shellQuote(path))
+	cmd := r.buildCommand(ctx, target, "sh", "cat > "+shellQuote(path))
 	cmd.Stdin = strings.NewReader(content)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

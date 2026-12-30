@@ -64,7 +64,9 @@ var targetMethods = map[string]val.Kind{
 	"cd":     val.KindTarget,
 	"ct":     val.KindTarget,
 	"docker": val.KindTarget,
-	"exec":   val.KindLines,
+	"sh":     val.KindLines,
+	"bash":   val.KindLines,
+	"zsh":    val.KindLines,
 	"run":    val.KindRunningHandle,
 	"read":   val.KindLines,
 	"write":  val.KindExit,
@@ -73,6 +75,12 @@ var targetMethods = map[string]val.Kind{
 	"glob":   val.KindTable,
 	"grep":   val.KindTable,
 	"tools":  val.KindTable,
+}
+
+var shellTargetMethods = map[string]bool{
+	"sh":   true,
+	"bash": true,
+	"zsh":  true,
 }
 
 var jobMethods = map[string]val.Kind{
@@ -127,6 +135,7 @@ var validPipeVerbs = map[string]bool{
 }
 
 var targetMethodHints = map[string]string{
+	"exec":    "sh(...), bash(...), or zsh(...)",
 	"search":  "grep",
 	"rg":      "grep",
 	"replace": "edit",
@@ -157,9 +166,10 @@ var builtinHints = map[string]string{
 	"peek":     "expr | peek 5",
 	"handles":  "l2.handles()",
 	"effects":  "l2.effects()",
-	"bash":     "local.exec(...)",
-	"sh":       "local.exec(...)",
-	"cmd":      "local.exec(...)",
+	"bash":     "local.bash(...)",
+	"sh":       "local.sh(...)",
+	"zsh":      "local.zsh(...)",
+	"cmd":      "local.bash(...) or local.sh(...)",
 	"race":     "wait_any",
 	"join":     "wait_all",
 	"spawn":    "creature(...) or fork(...)",
@@ -170,6 +180,20 @@ var builtinHints = map[string]string{
 // Check runs sub-second static validation over a parsed cell against the
 // current immutable L2 handle table and named recipes before any statement executes.
 func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingRecipes map[string]int) error {
+	return CheckWithOptions(cell, existingHandles, existingRecipes, nil)
+}
+
+// CheckWithOptions runs static preflight validation and, when localShells is
+// non-nil, verifies that explicit local shell calls (`local.sh`/`local.bash`/
+// `local.zsh` and `local.run(..., shell=...)`) reference an installed shell.
+func CheckWithOptions(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingRecipes map[string]int, localShells []string) error {
+	var localShellSet map[string]bool
+	if localShells != nil {
+		localShellSet = make(map[string]bool, len(localShells))
+		for _, sh := range localShells {
+			localShellSet[sh] = true
+		}
+	}
 	scope := make(map[string]val.HandleMeta, len(existingHandles)+len(cell.Stmts))
 	for k, v := range existingHandles {
 		scope[k] = v
@@ -274,6 +298,137 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 			scope[s.Name] = val.HandleMeta{Kind: kind}
 		case *lang.ExprStmt:
 			if _, err := checkExpr(step, s.Expr, scope, recipes, false); err != nil {
+				return err
+			}
+		}
+		if localShellSet != nil {
+			if err := checkLocalShellStmt(step, stmt, localShellSet, localShells); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isLocalTargetExpr(expr lang.Expr) bool {
+	switch e := expr.(type) {
+	case *lang.IdentExpr:
+		return e.Name == "local"
+	case *lang.CallExpr:
+		if fe, ok := e.Callee.(*lang.FieldExpr); ok && fe.Field == "cd" {
+			return isLocalTargetExpr(fe.Object)
+		}
+	}
+	return false
+}
+
+func checkLocalShellStmt(step int, stmt lang.Stmt, localShellSet map[string]bool, localShells []string) error {
+	avail := "(none)"
+	if len(localShells) > 0 {
+		avail = strings.Join(localShells, ", ")
+	}
+	var walk func(expr lang.Expr) error
+	walk = func(expr lang.Expr) error {
+		if expr == nil {
+			return nil
+		}
+		switch e := expr.(type) {
+		case *lang.CallExpr:
+			if fe, ok := e.Callee.(*lang.FieldExpr); ok && isLocalTargetExpr(fe.Object) {
+				if shellTargetMethods[fe.Field] && !localShellSet[fe.Field] {
+					return &Diagnostic{
+						Step:    step,
+						Span:    e.Span,
+						Message: fmt.Sprintf("shell %q is not installed on local; available shells: %s", fe.Field, avail),
+					}
+				}
+				if fe.Field == "run" {
+					for _, a := range e.Args {
+						if a.Name == "shell" {
+							if lit, ok := a.Value.(*lang.StringLit); ok && shellTargetMethods[lit.Value] && !localShellSet[lit.Value] {
+								return &Diagnostic{
+									Step:    step,
+									Span:    a.Span,
+									Message: fmt.Sprintf("shell %q is not installed on local; available shells: %s", lit.Value, avail),
+								}
+							}
+						}
+					}
+				}
+			}
+			if err := walk(e.Callee); err != nil {
+				return err
+			}
+			for _, a := range e.Args {
+				if err := walk(a.Value); err != nil {
+					return err
+				}
+			}
+		case *lang.FieldExpr:
+			return walk(e.Object)
+		case *lang.IndexExpr:
+			if err := walk(e.Object); err != nil {
+				return err
+			}
+			return walk(e.Index)
+		case *lang.SliceExpr:
+			if err := walk(e.Object); err != nil {
+				return err
+			}
+			if err := walk(e.Start); err != nil {
+				return err
+			}
+			return walk(e.End)
+		case *lang.BinaryExpr:
+			if err := walk(e.Left); err != nil {
+				return err
+			}
+			return walk(e.Right)
+		case *lang.UnaryExpr:
+			return walk(e.Expr)
+		case *lang.EffectExpr:
+			return walk(e.Expr)
+		case *lang.FallbackExpr:
+			if err := walk(e.Left); err != nil {
+				return err
+			}
+			return walk(e.Right)
+		case *lang.LambdaExpr:
+			return walk(e.Body)
+		case *lang.ListLit:
+			for _, it := range e.Items {
+				if err := walk(it); err != nil {
+					return err
+				}
+			}
+		case *lang.RecordLit:
+			for _, ent := range e.Entries {
+				if err := walk(ent.Value); err != nil {
+					return err
+				}
+			}
+		case *lang.PipeExpr:
+			if err := walk(e.Input); err != nil {
+				return err
+			}
+			for _, st := range e.Stages {
+				for _, a := range st.Args {
+					if err := walk(a.Value); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	switch s := stmt.(type) {
+	case *lang.AssignStmt:
+		return walk(s.Expr)
+	case *lang.ExprStmt:
+		return walk(s.Expr)
+	case *lang.FnStmt:
+		for _, bs := range s.Body {
+			if err := checkLocalShellStmt(step, bs, localShellSet, localShells); err != nil {
 				return err
 			}
 		}
@@ -496,7 +651,7 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
-				Message: fmt.Sprintf("unknown Target method %q%s; valid methods: cd, ct, docker, exec, run, read, write, edit, ls, glob, grep, tools", e.Field, hint),
+				Message: fmt.Sprintf("unknown Target method %q%s; valid methods: cd, ct, docker, sh, bash, zsh, run, read, write, edit, ls, glob, grep, tools", e.Field, hint),
 			}
 		}
 		if objKind == val.KindRunningHandle {
@@ -682,14 +837,14 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    call.Span,
-					Message: "local is already a pre-bound Target; use local.exec(...), local.read(...), or local.cd(\"/path\") directly",
+					Message: "local is already a pre-bound Target; use local.bash(...), local.sh(...), local.read(...), or local.cd(\"/path\") directly",
 				}
 			}
 			if _, bound := scope[callee.Name]; bound {
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    call.Span,
-					Message: fmt.Sprintf("handle %q is not callable; call a method like %s.exec(...) or pipe it with '|'", callee.Name, callee.Name),
+					Message: fmt.Sprintf("handle %q is not callable; call a method like %s.sh(...) or pipe it with '|'", callee.Name, callee.Name),
 				}
 			}
 			hint := ""
@@ -763,10 +918,25 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 		if err != nil {
 			return "", err
 		}
-		// Check on_timeout, effect, and timeout kwargs statically on .run() / .exec()
-		if callee.Field == "run" || callee.Field == "exec" {
+		// Check on_timeout, effect, shell, and timeout kwargs statically on .run() / .sh() / .bash() / .zsh()
+		if callee.Field == "run" || shellTargetMethods[callee.Field] {
 			for _, a := range call.Args {
 				switch a.Name {
+				case "shell":
+					if callee.Field != "run" {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    a.Span,
+							Message: fmt.Sprintf("shell= is only valid on .run(); call .sh(...), .bash(...), or .zsh(...) directly"),
+						}
+					}
+					if s, ok := a.Value.(*lang.StringLit); ok && !shellTargetMethods[s.Value] {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    a.Span,
+							Message: fmt.Sprintf("invalid shell=%q; use \"sh\", \"bash\", or \"zsh\"", s.Value),
+						}
+					}
 				case "on_timeout":
 					if s, ok := a.Value.(*lang.StringLit); ok && s.Value != "kill" && s.Value != "detach" {
 						return "", &Diagnostic{
@@ -779,7 +949,7 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 					return "", &Diagnostic{
 						Step:    step,
 						Span:    a.Span,
-						Message: "use prefix annotation instead of effect=: `@ro local.exec(...)` or `@irreversible local.exec(...)`",
+						Message: "use prefix annotation instead of effect=: `@ro local.sh(...)` or `@irreversible local.bash(...)`",
 					}
 				case "timeout":
 					if err := checkDurationArg(step, a); err != nil {

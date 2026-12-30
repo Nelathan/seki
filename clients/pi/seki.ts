@@ -105,6 +105,7 @@ interface DaemonRequest {
 	session?: string;
 	cell?: string;
 	cwd?: string;
+	env?: string[];
 	stream_spawns?: boolean;
 	agent_complete?: {
 		agent_id: string;
@@ -287,6 +288,16 @@ async function daemonRpc(
 	}
 }
 
+function callerEnvList(): string[] {
+	const out: string[] = [];
+	for (const [k, v] of Object.entries(process.env)) {
+		if (v !== undefined) {
+			out.push(`${k}=${v}`);
+		}
+	}
+	return out;
+}
+
 async function evalCell(
 	sessionId: string,
 	cell: string,
@@ -300,6 +311,7 @@ async function evalCell(
 			session: sessionId,
 			cell,
 			cwd,
+			env: callerEnvList(),
 			stream_spawns: Boolean(onSpawn),
 		},
 		signal,

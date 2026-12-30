@@ -31,6 +31,7 @@ type Request struct {
 	Session       string               `json:"session,omitempty"` // defaults to "default"
 	Cell          string               `json:"cell,omitempty"`
 	Cwd           string               `json:"cwd,omitempty"` // caller working directory for local()
+	Env           []string             `json:"env,omitempty"` // caller environment ("KEY=VALUE") for local commands & shell preflight
 	StreamSpawns  bool                 `json:"stream_spawns,omitempty"`
 	AgentComplete *AgentCompleteParams `json:"agent_complete,omitempty"`
 }
@@ -366,7 +367,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request, writeFrame func(any
 				writeFrame(StreamEvent{Event: "spawn", Spawn: &spCopy})
 			}
 		}
-		res := sess.eval.EvalCellWithCwd(ctx, req.Cell, req.Cwd)
+		res := sess.eval.EvalCellWithOptions(ctx, req.Cell, req.Cwd, req.Env)
 		sess.eval.OnSpawn = nil
 		if err := sess.store.Save(); err != nil {
 			sess.store.AddWarning(fmt.Sprintf("warning: failed to persist session %q: %v", sess.store.ID, err))
