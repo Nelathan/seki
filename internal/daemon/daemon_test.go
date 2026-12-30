@@ -201,3 +201,77 @@ dur | emit
 		t.Fatalf("daemon #2 Serve error: %v", err)
 	}
 }
+
+func TestRestoredJobCannotTouchOtherSessionJobAndShutdownKillsJobs(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "d.sock")
+	pidFile := filepath.Join(dir, "jobA.pid")
+
+	cancel1, errCh1 := startTestDaemon(t, sock, dir, 0)
+	defer cancel1()
+
+	rA, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "sessA",
+		Cell:    `job = local.run("echo $$ > ` + pidFile + `; sleep 60")`,
+	})
+	if err != nil || !rA.OK {
+		t.Fatalf("session A run failed: err=%v resp=%+v", err, rA)
+	}
+	// Wait briefly until pidFile is written.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(b))) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Shut down daemon #1: running job must be terminated (no orphan).
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatalf("shutdown #1 failed: %v", err)
+	}
+	if err := <-errCh1; err != nil {
+		t.Fatalf("daemon #1 error: %v", err)
+	}
+
+	// Restart daemon #2 and start a fresh job in session B.
+	cancel2, errCh2 := startTestDaemon(t, sock, dir, 0)
+	defer cancel2()
+
+	rB, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "sessB",
+		Cell:    `innocent = local.run("sleep 60")`,
+	})
+	if err != nil || !rB.OK {
+		t.Fatalf("session B run failed: err=%v resp=%+v", err, rB)
+	}
+
+	// Session A's restored handle must fail as lost_on_restart and must NOT inspect or kill B's job.
+	rA2, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "sessA",
+		Cell:    `@irreversible job.kill()`,
+	})
+	if err != nil || rA2.OK || rA2.Failure == nil || !strings.Contains(rA2.Failure.Error, "lost when the seki daemon restarted") {
+		t.Fatalf("expected lost_on_restart error on restored job, got err=%v resp=%+v", err, rA2)
+	}
+
+	// Session B's job must still be running.
+	rB2, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "sessB",
+		Cell:    `innocent.status() | emit`,
+	})
+	if err != nil || !rB2.OK || len(rB2.Emits) != 1 || !strings.Contains(rB2.Emits[0].Text, "status: running") {
+		t.Fatalf("expected session B job still running, got err=%v resp=%+v", err, rB2)
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatalf("shutdown #2 failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("daemon #2 error: %v", err)
+	}
+}

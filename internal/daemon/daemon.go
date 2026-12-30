@@ -268,6 +268,9 @@ func (s *Server) Close() {
 		if s.ln != nil {
 			_ = s.ln.Close()
 		}
+		if s.runner != nil {
+			s.runner.Close()
+		}
 	})
 }
 

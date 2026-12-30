@@ -3,6 +3,8 @@ package exec
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -131,15 +133,44 @@ type Runner struct {
 	mu         sync.RWMutex
 	jobs       map[string]*Job
 	nextJobID  int
+	runPrefix  string
 	sshCtrlDir string
 }
 
 func NewRunner(stateDir string) *Runner {
 	ctrlDir := filepath.Join(stateDir, "ssh")
 	_ = os.MkdirAll(ctrlDir, 0o700)
+	var b [3]byte
+	_, _ = rand.Read(b[:])
 	return &Runner{
 		jobs:       make(map[string]*Job),
+		runPrefix:  hex.EncodeToString(b[:]),
 		sshCtrlDir: ctrlDir,
+	}
+}
+
+// Close terminates all currently running background jobs owned by this Runner
+// so `seki stop` / daemon shutdown does not leave orphan processes behind.
+func (r *Runner) Close() {
+	r.mu.RLock()
+	running := make([]*Job, 0, len(r.jobs))
+	for _, j := range r.jobs {
+		j.mu.RLock()
+		isRunning := j.Status == "running"
+		j.mu.RUnlock()
+		if isRunning {
+			running = append(running, j)
+		}
+	}
+	r.mu.RUnlock()
+	for _, j := range running {
+		r.killJob(j, "killed")
+	}
+	for _, j := range running {
+		select {
+		case <-j.done:
+		case <-time.After(1 * time.Second):
+		}
 	}
 }
 
@@ -226,7 +257,7 @@ func (r *Runner) startJob(target *val.TargetVal, shellCmd string) (*Job, error) 
 
 	r.mu.Lock()
 	r.nextJobID++
-	id := fmt.Sprintf("j%d", r.nextJobID)
+	id := fmt.Sprintf("j%s-%d", r.runPrefix, r.nextJobID)
 	job := &Job{
 		ID:         id,
 		Cmd:        shellCmd,

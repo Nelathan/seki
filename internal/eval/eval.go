@@ -394,6 +394,9 @@ func extractJobIDs(fnName string, pos []val.Value) ([]string, error) {
 				if !ok {
 					return nil, fmt.Errorf("%s() list item %d must be RunningHandle, got %s", fnName, i, it.Kind())
 				}
+				if rh.Status == "lost_on_restart" {
+					return nil, fmt.Errorf("job %s was lost when the seki daemon restarted; start a new job instead", rh.ID)
+				}
 				ids = append(ids, rh.ID)
 			}
 			return ids, nil
@@ -403,6 +406,9 @@ func extractJobIDs(fnName string, pos []val.Value) ([]string, error) {
 		rh, ok := p.(*val.RunningHandleVal)
 		if !ok {
 			return nil, fmt.Errorf("%s() arg %d must be RunningHandle (or pass a List of RunningHandles), got %s", fnName, i+1, p.Kind())
+		}
+		if rh.Status == "lost_on_restart" {
+			return nil, fmt.Errorf("job %s was lost when the seki daemon restarted; start a new job instead", rh.ID)
 		}
 		ids = append(ids, rh.ID)
 	}
@@ -1350,6 +1356,9 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 }
 
 func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val.RunningHandleVal, method string, pos []val.Value, kw map[string]val.Value, effs []store.EffectEntry) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
+	if job.Status == "lost_on_restart" {
+		return nil, nil, val.EffectReadonly, nil, effs, fmt.Errorf("job %s was lost when the seki daemon restarted; start a new job instead", job.ID)
+	}
 	switch method {
 	case "status":
 		rec, err := ev.Runner.JobStatus(job.ID)
