@@ -760,6 +760,20 @@ func (ev *Evaluator) evalArgs(ctx context.Context, turn, step int, args []lang.A
 func (ev *Evaluator) evalCall(ctx context.Context, turn, step int, call *lang.CallExpr, effectOverride val.EffectClass) (val.Value, *val.ExitVal, val.EffectClass, []EmitOutput, []store.EffectEntry, error) {
 	// Builtin function call
 	if id, ok := call.Callee.(*lang.IdentExpr); ok {
+		if isDecoderFunc(id.Name) {
+			if len(call.Args) != 1 || call.Args[0].Name != "" {
+				return nil, nil, val.EffectReadonly, nil, nil, fmt.Errorf("%s() requires a single Lines, String, or Blob argument", id.Name)
+			}
+			v, ex, efClass, em, effs, err := ev.evalExprWithEffect(ctx, turn, step, call.Args[0].Value, effectOverride)
+			if err != nil {
+				return nil, ex, efClass, em, effs, err
+			}
+			parsed, err := decodeStructured(id.Name, v)
+			if err != nil {
+				return nil, ex, efClass, em, effs, err
+			}
+			return parsed, ex, efClass, em, effs, nil
+		}
 		pos, kw, effs, err := ev.evalArgs(ctx, turn, step, call.Args)
 		if err != nil {
 			return nil, nil, val.EffectReadonly, nil, effs, err
@@ -1908,11 +1922,14 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		return ev.applyWhereShorthand(ctx, turn, step, input, st.Args[0].Value)
 
 	case "map", "each":
-		lam, ok := st.Args[0].Value.(*lang.LambdaExpr)
-		if !ok {
-			return nil, val.EffectReadonly, nil, fmt.Errorf("%s expects an inline lambda `x => expr`", st.Verb)
+		switch arg := st.Args[0].Value.(type) {
+		case *lang.LambdaExpr:
+			return ev.applyMapEach(ctx, turn, step, input, arg)
+		case *lang.IdentExpr:
+			return ev.applyMapEachCallable(ctx, turn, step, input, arg.Name)
+		default:
+			return nil, val.EffectReadonly, nil, fmt.Errorf("%s expects a lambda `x => expr` or unary callable (`json`, `jsonl`, `csv`, `tsv`, or 1-arg `fn`)", st.Verb)
 		}
-		return ev.applyMapEach(ctx, turn, step, input, lam)
 
 	case "select":
 		tbl, ok := input.(*val.TableVal)
@@ -1990,53 +2007,6 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		default:
 			return nil, val.EffectReadonly, nil, fmt.Errorf("sort expects Lines, Table, or List, got %s", input.Kind())
 		}
-
-	case "json":
-		raw := input.Project()
-		jv, err := val.NewJson(raw)
-		if err != nil {
-			return nil, val.EffectReadonly, nil, fmt.Errorf("json parse failed: %v", err)
-		}
-		return val.FromJSONValue(jv.Parsed), val.EffectReadonly, nil, nil
-
-	case "jsonl":
-		lines, ok := input.(*val.LinesVal)
-		if !ok {
-			lines = val.NewLines(string(input.Project()))
-		}
-		var parsed []any
-		for i, l := range lines.Lines {
-			trimmed := strings.TrimSpace(l)
-			if trimmed == "" {
-				continue
-			}
-			var item any
-			if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
-				if sanitized, changed := val.SanitizeNonStandardJSON([]byte(trimmed)); changed {
-					if err2 := json.Unmarshal(sanitized, &item); err2 == nil {
-						parsed = append(parsed, item)
-						continue
-					}
-				}
-				return nil, val.EffectReadonly, nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
-			}
-			parsed = append(parsed, item)
-		}
-		return val.FromJSONValue(parsed), val.EffectReadonly, nil, nil
-
-	case "csv":
-		tbl, err := parseDelimitedTable(string(input.Project()), ',')
-		if err != nil {
-			return nil, val.EffectReadonly, nil, fmt.Errorf("csv parse failed: %v", err)
-		}
-		return tbl, val.EffectReadonly, nil, nil
-
-	case "tsv":
-		tbl, err := parseDelimitedTable(string(input.Project()), '\t')
-		if err != nil {
-			return nil, val.EffectReadonly, nil, fmt.Errorf("tsv parse failed: %v", err)
-		}
-		return tbl, val.EffectReadonly, nil, nil
 
 	case "lines":
 		if lv, ok := input.(*val.ListVal); ok {
@@ -2262,7 +2232,80 @@ func (ev *Evaluator) applyWhereLambda(ctx context.Context, turn, step int, input
 	}
 }
 
-func (ev *Evaluator) applyMapEach(ctx context.Context, turn, step int, input val.Value, lam *lang.LambdaExpr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+func isDecoderFunc(name string) bool {
+	switch name {
+	case "json", "jsonl", "csv", "tsv":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeStructured(kind string, input val.Value) (val.Value, error) {
+	var raw []byte
+	var linesVal *val.LinesVal
+	switch x := input.(type) {
+	case *val.LinesVal:
+		linesVal = x
+		raw = x.Project()
+	case *val.StringVal:
+		raw = []byte(x.V)
+	case *val.BlobVal:
+		raw = x.Data
+	case *val.ListVal:
+		return nil, fmt.Errorf("%s() expects Lines, String, or Blob, got List; use `| map %s` to parse each item", kind, kind)
+	default:
+		return nil, fmt.Errorf("%s() expects Lines, String, or Blob, got %s", kind, input.Kind())
+	}
+
+	switch kind {
+	case "json":
+		jv, err := val.NewJson(raw)
+		if err != nil {
+			return nil, fmt.Errorf("json parse failed: %v", err)
+		}
+		return val.FromJSONValue(jv.Parsed), nil
+	case "jsonl":
+		if linesVal == nil {
+			linesVal = val.NewLines(string(raw))
+		}
+		var parsed []any
+		for i, l := range linesVal.Lines {
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" {
+				continue
+			}
+			var item any
+			if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
+				if sanitized, changed := val.SanitizeNonStandardJSON([]byte(trimmed)); changed {
+					if err2 := json.Unmarshal(sanitized, &item); err2 == nil {
+						parsed = append(parsed, item)
+						continue
+					}
+				}
+				return nil, fmt.Errorf("jsonl parse failed at line %d: %v", i+1, err)
+			}
+			parsed = append(parsed, item)
+		}
+		return val.FromJSONValue(parsed), nil
+	case "csv":
+		tbl, err := parseDelimitedTable(string(raw), ',')
+		if err != nil {
+			return nil, fmt.Errorf("csv parse failed: %v", err)
+		}
+		return tbl, nil
+	case "tsv":
+		tbl, err := parseDelimitedTable(string(raw), '\t')
+		if err != nil {
+			return nil, fmt.Errorf("tsv parse failed: %v", err)
+		}
+		return tbl, nil
+	default:
+		return nil, fmt.Errorf("unknown decoder %q", kind)
+	}
+}
+
+func (ev *Evaluator) applyMapEachItems(input val.Value, fn func(it val.Value) (val.Value, val.EffectClass, []store.EffectEntry, error)) (val.Value, val.EffectClass, []store.EffectEntry, error) {
 	var items []val.Value
 	switch x := input.(type) {
 	case *val.LinesVal:
@@ -2287,9 +2330,7 @@ func (ev *Evaluator) applyMapEach(ctx context.Context, turn, step int, input val
 	allRecords := len(items) > 0
 
 	for _, it := range items {
-		ev.pushEnv(map[string]val.Value{lam.Param: it})
-		v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, lam.Body)
-		ev.popEnv()
+		v, ec, ef, err := fn(it)
 		effs = append(effs, ef...)
 		efClass = maxEffect(efClass, ec)
 		if err != nil {
@@ -2321,6 +2362,34 @@ func (ev *Evaluator) applyMapEach(ctx context.Context, turn, step int, input val
 	}
 
 	return &val.ListVal{Items: results}, efClass, effs, nil
+}
+
+func (ev *Evaluator) applyMapEach(ctx context.Context, turn, step int, input val.Value, lam *lang.LambdaExpr) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+	return ev.applyMapEachItems(input, func(it val.Value) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+		ev.pushEnv(map[string]val.Value{lam.Param: it})
+		v, _, ec, _, ef, err := ev.evalExpr(ctx, turn, step, lam.Body)
+		ev.popEnv()
+		return v, ec, ef, err
+	})
+}
+
+func (ev *Evaluator) applyMapEachCallable(ctx context.Context, turn, step int, input val.Value, name string) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+	if isDecoderFunc(name) {
+		return ev.applyMapEachItems(input, func(it val.Value) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+			v, err := decodeStructured(name, it)
+			return v, val.EffectReadonly, nil, err
+		})
+	}
+	if recipe, ok := ev.Store.GetRecipe(name); ok {
+		if len(recipe.Params) != 1 {
+			return nil, val.EffectReadonly, nil, fmt.Errorf("map/each expects a 1-argument recipe, but %q takes %d argument(s)", name, len(recipe.Params))
+		}
+		return ev.applyMapEachItems(input, func(it val.Value) (val.Value, val.EffectClass, []store.EffectEntry, error) {
+			v, _, ec, _, ef, err := ev.evalRecipe(ctx, turn, step, recipe, []val.Value{it}, nil)
+			return v, ec, ef, err
+		})
+	}
+	return nil, val.EffectReadonly, nil, fmt.Errorf("map/each expects a lambda `x => expr` or unary callable (`json`, `jsonl`, `csv`, `tsv`, or 1-arg `fn`), got %q", name)
 }
 
 func matchPredicate(lhs val.Value, op string, rhs val.Value) (bool, error) {

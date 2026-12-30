@@ -36,6 +36,17 @@ var builtinFuncs = map[string]val.Kind{
 	"return_parent": val.KindRecord,
 	"bail":          val.KindRecord,
 	"preview":       val.KindString,
+	"json":          val.KindJson,
+	"jsonl":         val.KindTable,
+	"csv":           val.KindTable,
+	"tsv":           val.KindTable,
+}
+
+var decoderFuncs = map[string]bool{
+	"json":  true,
+	"jsonl": true,
+	"csv":   true,
+	"tsv":   true,
 }
 
 var reservedRoots = map[string]bool{
@@ -108,10 +119,6 @@ var validPipeVerbs = map[string]bool{
 	"count_by": true,
 	"grep":     true,
 	"sort":     true,
-	"json":     true,
-	"jsonl":    true,
-	"csv":      true,
-	"tsv":      true,
 	"lines":    true,
 	"unique":   true,
 	"reverse":  true,
@@ -522,10 +529,13 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 
 func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, recipes map[string]int) (val.Kind, error) {
 	// Validate arguments first.
-	for _, a := range call.Args {
-		if _, err := checkExpr(step, a.Value, scope, recipes, false); err != nil {
+	argKinds := make([]val.Kind, len(call.Args))
+	for i, a := range call.Args {
+		k, err := checkExpr(step, a.Value, scope, recipes, false)
+		if err != nil {
 			return "", err
 		}
+		argKinds[i] = k
 	}
 
 	switch callee := call.Callee.(type) {
@@ -575,6 +585,30 @@ func checkCall(step int, call *lang.CallExpr, scope map[string]val.HandleMeta, r
 				Step:    step,
 				Span:    call.Span,
 				Message: fmt.Sprintf("unknown function %q%s; run `seki guide` for built-in primitives", callee.Name, hint),
+			}
+		}
+		if decoderFuncs[callee.Name] {
+			if len(call.Args) != 1 || call.Args[0].Name != "" {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Span,
+					Message: fmt.Sprintf("%s() requires a single Lines, String, or Blob argument, e.g. %s(raw)", callee.Name, callee.Name),
+				}
+			}
+			ak := argKinds[0]
+			if ak != "" && ak != val.KindLines && ak != val.KindString && ak != val.KindBlob {
+				if ak == val.KindList {
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    call.Args[0].Span,
+						Message: fmt.Sprintf("%s() expects Lines, String, or Blob, got List; use `| map %s` to parse each item", callee.Name, callee.Name),
+					}
+				}
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    call.Args[0].Span,
+					Message: fmt.Sprintf("%s() expects Lines, String, or Blob, got %s", callee.Name, ak),
+				}
 			}
 		}
 		if callee.Name == "wait_all" || callee.Name == "wait_any" || callee.Name == "merge" {
@@ -664,6 +698,21 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 	}
 	for stIdx, st := range pipe.Stages {
 		if !validPipeVerbs[st.Verb] {
+			if decoderFuncs[st.Verb] {
+				var msg string
+				if stIdx > 0 && pipe.Stages[stIdx-1].Verb == "map" {
+					msg = fmt.Sprintf("%s is a constructor, not a pipe verb; use `| map %s` or `map x => %s(...)`", st.Verb, st.Verb, st.Verb)
+				} else if curKind == val.KindList {
+					msg = fmt.Sprintf("%s is a constructor, not a pipe verb; use `| map %s` to parse each item", st.Verb, st.Verb)
+				} else {
+					msg = fmt.Sprintf("%s is a constructor, not a pipe verb; use `%s(x)`", st.Verb, st.Verb)
+				}
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: msg,
+				}
+			}
 			hint := ""
 			if sug, ok := pipeVerbHints[st.Verb]; ok {
 				hint = fmt.Sprintf(" (did you mean %q?)", sug)
@@ -694,30 +743,58 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 				}
 			}
 		case "map", "each":
-			if len(st.Args) != 1 {
+			if len(st.Args) != 1 || st.Args[0].Name != "" {
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Span,
-					Message: fmt.Sprintf("%s requires a single lambda argument, e.g. `| %s x => x.path`", st.Verb, st.Verb),
+					Message: fmt.Sprintf("%s requires a single lambda or unary callable, e.g. `| %s x => x.path` or `| %s json`", st.Verb, st.Verb, st.Verb),
 				}
 			}
-			lam, ok := st.Args[0].Value.(*lang.LambdaExpr)
-			if !ok {
+			switch arg := st.Args[0].Value.(type) {
+			case *lang.LambdaExpr:
+				child := childScopeWith(scope, arg.Param, elemKindFor(curKind))
+				bodyKind, err := checkExpr(step, arg.Body, child, recipes, false)
+				if err != nil {
+					return "", err
+				}
+				if bodyKind == val.KindRecord {
+					curKind = val.KindTable
+				} else {
+					curKind = val.KindList
+				}
+			case *lang.IdentExpr:
+				if decoderFuncs[arg.Name] {
+					ek := elemKindFor(curKind)
+					if ek != "" && ek != val.KindLines && ek != val.KindString && ek != val.KindBlob {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    arg.Span,
+							Message: fmt.Sprintf("%s() expects Lines, String, or Blob items, got %s (from %s)", arg.Name, ek, curKind),
+						}
+					}
+					curKind = val.KindList
+				} else if arity, isRecipe := recipes[arg.Name]; isRecipe {
+					if arity != 1 {
+						return "", &Diagnostic{
+							Step:    step,
+							Span:    arg.Span,
+							Message: fmt.Sprintf("%s expects a 1-argument recipe, but %q takes %d argument(s)", st.Verb, arg.Name, arity),
+						}
+					}
+					curKind = val.KindList
+				} else {
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    arg.Span,
+						Message: fmt.Sprintf("%s expects a lambda `x => expr` or unary callable (`json`, `jsonl`, `csv`, `tsv`, or 1-arg `fn`), e.g. `| %s r => r.name` or `| %s json`", st.Verb, st.Verb, st.Verb),
+					}
+				}
+			default:
 				return "", &Diagnostic{
 					Step:    step,
 					Span:    st.Args[0].Span,
-					Message: fmt.Sprintf("%s expects an inline lambda `x => expr`, e.g. `| %s r => r.name`", st.Verb, st.Verb),
+					Message: fmt.Sprintf("%s expects a lambda `x => expr` or unary callable (`json`, `jsonl`, `csv`, `tsv`, or 1-arg `fn`), e.g. `| %s r => r.name` or `| %s json`", st.Verb, st.Verb, st.Verb),
 				}
-			}
-			child := childScopeWith(scope, lam.Param, elemKindFor(curKind))
-			bodyKind, err := checkExpr(step, lam.Body, child, recipes, false)
-			if err != nil {
-				return "", err
-			}
-			if bodyKind == val.KindRecord {
-				curKind = val.KindTable
-			} else {
-				curKind = val.KindList
 			}
 		case "grep":
 			if len(st.Args) < 1 || len(st.Args) > 5 {
@@ -792,19 +869,6 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 					Step:    step,
 					Span:    st.Span,
 					Message: "select requires at least one column name, e.g. `| select name, status`",
-				}
-			}
-			curKind = val.KindTable
-		case "json":
-			curKind = val.KindJson
-		case "jsonl":
-			curKind = val.KindTable
-		case "csv", "tsv":
-			if len(st.Args) != 0 {
-				return "", &Diagnostic{
-					Step:    step,
-					Span:    st.Span,
-					Message: fmt.Sprintf("%s takes no arguments: `| %s`", st.Verb, st.Verb),
 				}
 			}
 			curKind = val.KindTable
@@ -912,6 +976,11 @@ func findMutatingMethod(expr lang.Expr) string {
 				return fe.Field
 			}
 		}
+		for _, a := range e.Args {
+			if m := findMutatingMethod(a.Value); m != "" {
+				return m
+			}
+		}
 	case *lang.FallbackExpr:
 		if m := findMutatingMethod(e.Left); m != "" {
 			return m
@@ -942,7 +1011,7 @@ func childScopeWith(parent map[string]val.HandleMeta, name string, kind val.Kind
 }
 
 func validVerbList() string {
-	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "count_by", "grep", "sort", "json", "jsonl", "csv", "tsv", "lines", "unique", "reverse", "emit", "peek"}, ", ")
+	return strings.Join([]string{"where", "map", "each", "select", "tail", "head", "slice", "nl", "count", "count_by", "grep", "sort", "lines", "unique", "reverse", "emit", "peek"}, ", ")
 }
 
 func checkSubAgentCall(step int, fn string, call *lang.CallExpr) error {

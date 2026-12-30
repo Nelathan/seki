@@ -457,7 +457,7 @@ ctx_hits = log | grep "ERR" context=1 numbered=true
 ctx_hits | emit
 
 jl = @ro local.exec("printf '{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":5}\n'")
-tbl = jl | jsonl | where n > 2 | select name
+tbl = jsonl(jl) | where n > 2 | select name
 tbl | emit
 
 job = @ro local.run("echo boot; sleep 0.05; echo SERVER_READY port=8080; sleep 2")
@@ -638,7 +638,7 @@ func TestExecStdoutStderrViewsAndJobTailStream(t *testing.T) {
 
 	res := ev.EvalCell(ctx, `
 out = @ro local.exec("echo '{\"ok\":true}'; echo 'warn: noisy stderr' >&2")
-parsed = out.stdout | json
+parsed = json(out.stdout)
 err_lines = out.stderr
 parsed | emit
 err_lines | emit
@@ -854,14 +854,14 @@ id,service,ms
 009,auth,310
 010,"billing,core",250
 """
-tbl = raw_csv | csv
+tbl = csv(raw_csv)
 slow = tbl | where ms > 100 | sort ms desc
 by_svc = tbl | count_by service
 slow | emit
 by_svc | emit
 
 raw_tsv = "k\tv\nalpha\t2\nbeta\t10\n"
-tsv_tbl = raw_tsv | tsv | where v > 5
+tsv_tbl = tsv(raw_tsv) | where v > 5
 tsv_tbl | emit
 
 levels = ["warn", "err", "warn", "info", "err", "warn"]
@@ -980,13 +980,13 @@ nested | emit
 		t.Fatalf("unexpected nested emit output:\n%s", res4.Emits[0].Text)
 	}
 
-	// 5. Python NaN / Infinity in | json and | jsonl (preserving quoted "NaN").
+	// 5. Python NaN / Infinity in json() and jsonl() (preserving quoted "NaN").
 	res5 := ev.EvalCellWithCwd(ctx, `
 raw = "{\"step\": 50, \"ctx_gain\": NaN, \"pos_inf\": Infinity, \"neg_inf\": -Infinity, \"label\": \"NaN\"}"
-parsed = raw | json
+parsed = json(raw)
 parsed | emit
 jl = "{\"a\": 1, \"b\": NaN}\n{\"a\": 2, \"b\": 3.5}"
-jlt = jl | jsonl
+jlt = jsonl(jl)
 jlt | emit
 `, dir)
 	if res5.Failure != nil {
@@ -997,5 +997,63 @@ jlt | emit
 	}
 	if !strings.Contains(res5.Emits[1].Text, "3.5") || !strings.Contains(res5.Emits[1].Text, "null") {
 		t.Fatalf("unexpected NaN jsonl table: %s", res5.Emits[1].Text)
+	}
+}
+
+func TestDecoderConstructorsAndMapCallable(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "svc-a.json"), []byte(`{"name":"svc-a","mem":4096,"hc":false}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "svc-b.json"), []byte(`{"name":"svc-b","mem":1024,"hc":false}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "svc-c.json"), []byte(`{"name":"svc-c","mem":8192,"hc":false}`), 0o644)
+
+	// 1. Both `map f => json(local.read(f.path))` and `map f => local.read(f.path) | map json`
+	//    auto-promote homogeneous JSON objects into a queryable Table, and point-free `| map <fn>` works.
+	res := ev.EvalCellWithCwd(ctx, `
+files = local.glob("*.json")
+via_lambda = files | map f => json(local.read(f.path)) | where mem > 2048 | sort mem desc | emit
+via_pointfree = files | map f => local.read(f.path) | map json | where mem > 2048 | sort mem desc | emit
+fn get_name(r) { r.name }
+names = via_pointfree | map get_name | lines | emit
+exec_ro = json(@ro local.exec("echo '{\"v\":42}'")) | emit
+exec_ro2 = @ro json(local.exec("echo '{\"v\":99}'")) | emit
+`, dir)
+	if res.Failure != nil {
+		t.Fatalf("constructor + map callable cell failed: %s", res.Failure.Format())
+	}
+	if len(res.Emits) != 5 {
+		t.Fatalf("expected 5 emits, got %d", len(res.Emits))
+	}
+	if res.Emits[0].Text != res.Emits[1].Text || !strings.Contains(res.Emits[0].Text, "svc-c") || !strings.Contains(res.Emits[0].Text, "svc-a") || strings.Contains(res.Emits[0].Text, "svc-b") {
+		t.Fatalf("unexpected mapped json tables:\nlambda:\n%s\npointfree:\n%s", res.Emits[0].Text, res.Emits[1].Text)
+	}
+	if res.Emits[2].Text != "svc-c\nsvc-a" {
+		t.Fatalf("unexpected recipe-mapped names: %q", res.Emits[2].Text)
+	}
+	if !strings.Contains(res.Emits[3].Text, "v: 42") || !strings.Contains(res.Emits[4].Text, "v: 99") {
+		t.Fatalf("unexpected exec json outputs: %q / %q", res.Emits[3].Text, res.Emits[4].Text)
+	}
+	if len(ev.Store.ListEffects()) != 0 {
+		t.Fatalf("expected 0 committed effects for @ro json(local.exec(...)), got %d", len(ev.Store.ListEffects()))
+	}
+
+	// 2. Preflight single-fix diagnostics for removed pipe verbs and type mismatches.
+	cases := []struct {
+		code string
+		want string
+	}{
+		{`r = local.read("svc-a.json") | json`, "json is a constructor, not a pipe verb; use `json(x)`"},
+		{`r = files | map f => local.read(f.path) | json`, "json is a constructor, not a pipe verb; use `| map json` or `map x => json(...)`"},
+		{`raws = files | map f => local.read(f.path); r = json(raws)`, "json() expects Lines, String, or Blob, got List; use `| map json` to parse each item"},
+		{`r = json(files)`, "json() expects Lines, String, or Blob, got Table"},
+		{`r = files | map json`, "json() expects Lines, String, or Blob items, got Record (from Table)"},
+		{`r = @ro json(local.write("x.json", "{}"))`, `cannot annotate mutating method "write" with @ro`},
+	}
+	for _, tc := range cases {
+		got := ev.EvalCellWithCwd(ctx, tc.code, dir)
+		if got.Failure == nil || !strings.Contains(got.Failure.Error, tc.want) {
+			t.Fatalf("for %q expected error containing %q, got: %+v", tc.code, tc.want, got.Failure)
+		}
 	}
 }
