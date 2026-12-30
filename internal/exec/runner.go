@@ -373,6 +373,10 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 		// SIGINT / cancellation: keep detached if onTimeout=="detach", else kill.
 		if onTimeout != "detach" {
 			r.killJob(job, "killed")
+			select {
+			case <-job.done:
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 		return nil, nil, fmt.Errorf("interrupted while running command on %s", target.Describe())
 	}

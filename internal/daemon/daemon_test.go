@@ -275,3 +275,48 @@ func TestRestoredJobCannotTouchOtherSessionJobAndShutdownKillsJobs(t *testing.T)
 		t.Fatalf("daemon #2 error: %v", err)
 	}
 }
+
+func TestClientDisconnectCancelsActiveCommand(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "d.sock")
+
+	cancelDaemon, errCh := startTestDaemon(t, sock, dir, 0)
+	defer cancelDaemon()
+
+	reqCtx, cancelReq := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelReq()
+
+	_, err := daemon.SendContext(reqCtx, sock, daemon.Request{
+		Method:  "eval",
+		Session: "cancel-test",
+		Cell:    `a = @ro local.exec("echo kept"); b = @ro local.exec("sleep 10")`,
+	})
+	if err == nil {
+		t.Fatalf("expected canceled request error")
+	}
+
+	// Next cell on the same session must run promptly (not wait 10s) and prior handle `a` must be salvaged.
+	start := time.Now()
+	resp, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "cancel-test",
+		Cell:    `a | emit`,
+	})
+	elapsed := time.Since(start)
+	if err != nil || !resp.OK {
+		t.Fatalf("follow-up eval failed: err=%v resp=%+v", err, resp)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("follow-up eval took %s; active command was not interrupted", elapsed)
+	}
+	if len(resp.Emits) != 1 || resp.Emits[0].Text != "kept" {
+		t.Fatalf("expected salvaged handle `a` == kept, got %+v", resp.Emits)
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("daemon error: %v", err)
+	}
+}

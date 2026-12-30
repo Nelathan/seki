@@ -130,7 +130,10 @@ func runEval(args []string) {
 		os.Exit(1)
 	}
 
-	resp, err := daemon.Send(*sock, daemon.Request{
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	resp, err := daemon.SendContext(ctx, *sock, daemon.Request{
 		Method:  "eval",
 		Session: *session,
 		Cell:    cell,

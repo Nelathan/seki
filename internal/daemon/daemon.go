@@ -276,9 +276,32 @@ func (s *Server) Close() {
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
-	scanner := bufio.NewScanner(conn)
-	// Allow large cells (up to 4 MB).
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+
+	type rawMsg struct {
+		data []byte
+	}
+	msgCh := make(chan rawMsg, 4)
+
+	// Read frames in a dedicated goroutine so client disconnect / SIGINT /
+	// socket destroy cancels connCtx immediately while dispatch is running.
+	go func() {
+		defer close(msgCh)
+		scanner := bufio.NewScanner(conn)
+		// Allow large cells (up to 4 MB).
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			cp := append([]byte(nil), scanner.Bytes()...)
+			select {
+			case msgCh <- rawMsg{data: cp}:
+			case <-connCtx.Done():
+				return
+			}
+		}
+		cancelConn()
+	}()
+
 	enc := json.NewEncoder(conn)
 	var writeMu sync.Mutex
 	writeFrame := func(v any) {
@@ -287,13 +310,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		writeMu.Unlock()
 	}
 
-	for scanner.Scan() {
+	for msg := range msgCh {
 		var req Request
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		if err := json.Unmarshal(msg.data, &req); err != nil {
 			writeFrame(Response{OK: false, Error: "invalid JSON request: " + err.Error()})
 			continue
 		}
-		resp := s.dispatch(ctx, &req, writeFrame)
+		resp := s.dispatch(connCtx, &req, writeFrame)
 		writeFrame(resp)
 		if req.Method == "shutdown" {
 			s.Close()
@@ -521,18 +544,42 @@ func (s *Server) handleAgentReconcile(req *Request) Response {
 
 // Send sends one request to a running daemon at sockPath.
 func Send(sockPath string, req Request) (*Response, error) {
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	return SendContext(context.Background(), sockPath, req)
+}
+
+// SendContext sends one request and closes the connection immediately if ctx
+// is canceled (e.g. SIGINT), interrupting the active statement in the daemon.
+func SendContext(ctx context.Context, sockPath string, req Request) (*Response, error) {
+	var d net.Dialer
+	d.Timeout = 2 * time.Second
+	conn, err := d.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	if !scanner.Scan() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err := scanner.Err(); err != nil {
 			return nil, err
 		}
