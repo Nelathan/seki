@@ -20,9 +20,9 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 | Layer | Role | Mutability & Retention |
 |---|---|---|
 | **L1 — Attention** | Active prompt / message stream (owned by the host client) | Append-only until explicit `compact(...)`. Optimized for prefix KV-cache hit rate. |
-| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) & named recipes (`fn`) | Append-only bindings per session in the `seki` daemon, persisted atomically under `~/.seki/sessions/<id>/` with content-addressed blob spill (`SEKI_SPILL_BYTES`, default `256 KB`) and TTL eviction (`SEKI_SESSION_TTL`, default `168h`). Survives L1 compaction and daemon restarts. |
-| **L3 — Cold History** | Append-only turn log + compaction records | Immutable archive. Queried lazily via `l3.zoom(from, to)` or `l3.search(pattern)` without mutating L1. |
-| **Execution Plane** | Persistent Unix-socket Go daemon (`seki daemon`) | Owns sessions, multiplexed SSH transports, background jobs, and structured exit/status metadata. Survives client disconnects and `SIGINT`. |
+| **L2 — Working Memory** | Immutable typed handle table (`h1`, `app`, `oom_logs`) & named recipes (`fn`) | Append-only bindings per session in the `seki` daemon, persisted atomically under `~/.seki/sessions/<id>-<hash>/` with content-addressed blob spill (`SEKI_SPILL_BYTES`, default `8 KB`) and TTL eviction (`SEKI_SESSION_TTL`, default `168h`). Survives L1 compaction and daemon restarts. |
+| **L3 — Cold History** | Append-only turn log (source, receipts, emits, errors) + compaction records | Immutable archive. Queried lazily via `l3.zoom(from, to)` or `l3.search(pattern)` without mutating L1. |
+| **Execution Plane** | Persistent Unix-socket Go daemon (`seki daemon`) | Owns sessions, multiplexed SSH transports, background jobs, and structured exit/status metadata. Forwards per-request `cwd` and caller `env`; client disconnect cancels active statements; `seki stop` terminates running jobs. |
 
 ---
 
@@ -33,7 +33,7 @@ A minimal, typed, roll-forward orchestration REPL designed for LLM agents operat
 * **Scalars & literals:** `String` (`"..."`, `'...'`, multiline `"""..."""` / `'''...'''`, raw `r"..."` / `r"""..."""` / `` `...` ``), `Int` (including negative literals), `Float`, `Bool` (`true`/`false`), `Duration` (`500ms`, `30s`, `2m`, `1h`), `null`, `List [...]`, `Record { k: v }`.
 * **Field, index & slice access (0-based half-open; negative indices supported):**
   `rec.field`, `rec["key"]`, `lines[0]`, `lines[-1]`, `lines[10:30]`, `lines[-20:]`, `tbl[0:5]`.
-  `exec`/`run` `Lines` handles also expose separate `.stdout` and `.stderr` `Lines` views (and note `stderr=N` in their L1 receipt when `stderr` is non-empty).
+  `sh`/`bash`/`zsh`/`run` `Lines` handles also expose separate `.stdout` and `.stderr` `Lines` views (and note `stderr=N` in their L1 receipt when `stderr` is non-empty), and preserve trailing newlines on byte-faithful `t.write(...)` round-trips.
 
 ### L1 Receipt Format
 Every handle-producing expression returns a single receipt line to L1 unless explicitly projected:
@@ -58,6 +58,7 @@ Receipts include inline schema hints for `Table` columns, `Record` keys, and sho
   * `nl` (1-based line numbers; preserves origin line numbers across `slice`/`[a:b]`/`head`/`tail`, as does `| grep ... numbered=true`), `head [N]`, `tail [N]`, `slice <start> [end]`
   * `select col1, col2`, `sort [col] [desc]`, `count`, `count_by [col]` (frequency `Table` sorted descending), `lines`, `unique`, `reverse`
   * `peek [n]` (projects bounded preview to L1 and passes full value, exit metadata, and effect class through unchanged), `emit [max_bytes]` (projects full value up to `max_bytes` to L1, expanding small nested `Record`/`List` structures while keeping bulky handles as 1-line summaries, and passes through; bare `expr | emit` does not auto-bind an `hN` handle)
+* **Type safety on operators & sorting:** `+` concatenates `String` only with scalar values (never silently joining handle receipt summaries), and `| sort` validates column names against the `Table` schema.
 * **Inline Lambdas & Named L2 Recipes (No Closures):**
   * Lambdas (`x => expr`) are inline-only inside `| map`, `| each`, and `| where`—never stored as L2 handle values.
   * Multi-step reusable logic is factored into immutable named L2 recipes:
@@ -83,15 +84,15 @@ Every callable declares exactly one honest effect class. Effect annotations are 
 
 | Class | Meaning | Runtime Behavior |
 |---|---|---|
-| `@readonly` (`@ro`) | Zero external state mutation (`read`, `ls`, `glob`, `grep`, `tools`, `cd`, pipelines, `l2.*`, `l3.*`, `dry_run=true`, `@ro t.exec(...)`) | Freely retryable and never pollutes `effect_log`. Static preflight forbids annotating mutating methods (`write`, `edit`, `kill`) with `@ro`. |
-| `@compensable` | Mutates world state; declares a best-effort inverse recipe (`undo`). Default for `exec`, `run`, `write`, `edit`. | Logged to the session's `effect_log` before execution. Never assumed atomic across external systems. |
-| `@irreversible` | Destructive or externally visible mutation (`job.kill()`, `@irreversible t.exec(...)`, `@irreversible t.write(...)`, `@irreversible t.edit(...)`) | Prompts the host client approval gate (when interactive) and permanently logs in `effect_log`. |
+| `@readonly` (`@ro`) | Zero external state mutation (`read`, `ls`, `glob`, `grep`, `tools`, `cd`, pipelines, `l2.*`, `l3.*`, `dry_run=true`, `@ro t.sh(...)`/`@ro t.bash(...)`/`@ro t.zsh(...)`) | Freely retryable and skips `effect_log`. Static preflight forbids annotating mutating methods (`write`, `edit`, `kill`) with `@ro`; on shell calls (`sh`/`bash`/`zsh`), `@ro` is self-declared by the caller rather than sandbox-enforced. |
+| `@compensable` | Mutates world state; carries an optional best-effort `undo` note. Default for `sh`, `bash`, `zsh`, `run`, `write`, `edit`. | Appended and `fsync`ed to `effects.jsonl` before execution. Never assumed atomic across external systems. |
+| `@irreversible` | Destructive or externally visible mutation (`job.kill()`, `@irreversible t.sh(...)`, `@irreversible t.write(...)`, `@irreversible t.edit(...)`) | Checked on the daemon's parsed AST (resolving named `fn` recipes) to trigger the host client approval gate when interactive, and permanently logged in `effects.jsonl`. |
 
 ### Failure Salvage (Roll-Forward Semantics)
 When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT`):
 1. Statements `1..k-1` remain bound as immutable L2 handles—no work is discarded.
-2. If statement `k` was a non-zero `exec`/`run` (or `on_timeout="kill"`), its captured output is still bound into L2 (`salvaged_handles`) and a capped tail preview is included in `FailureReceipt.error`.
-3. Statement `k` halts and emits a structured `FailureReceipt`:
+2. If statement `k` was a non-zero `sh`/`bash`/`zsh`/`run` (or `on_timeout="kill"`), its captured output is still bound into L2 (`salvaged_handles`) and a capped tail preview is included in `FailureReceipt.error`.
+3. Statement `k` halts and emits a structured `FailureReceipt` (while still returning any compactions or spawns committed by statements `1..k-1`):
    ```text
    FailureReceipt {
      step: k,
@@ -100,7 +101,7 @@ When statement `k` of an `n`-statement cell fails (or is interrupted via `SIGINT
      effects_committed: [ { step: 2, class: "@compensable", action: "...", undo: "..." } ]
    }
    ```
-4. For expected non-zero exits (e.g., failing test runs), pass `allow_fail=true` on `t.exec(...)` so the handle binds with `exit=N` and the cell continues executing.
+4. For expected non-zero exits (e.g., failing test runs), pass `allow_fail=true` on `t.sh(...)`/`t.bash(...)`/`t.zsh(...)` so the handle binds with `exit=N` and the cell continues executing.
 
 ---
 
@@ -114,23 +115,23 @@ pve = ssh("pve")
 ct  = pve.ct(104)
 app = ct.docker("app")
 
-logs = @ro app.exec("cat /var/log/app.log")
+logs = @ro app.sh("cat /var/log/app.log")
 ```
 
 ### Target Methods
-* `t.exec(cmd, timeout=30s, on_timeout="kill"|"detach", allow_fail=false, undo="...")` → `Lines` (or `RunningHandle` on detach; prefix with `@ro` or `@irreversible` to override the `@compensable` default)
-* `t.run(cmd, timeout=60s, on_timeout="detach")` → `RunningHandle` (detaches immediately if `timeout` is omitted)
-* `t.read(path)` → `Lines` (`@readonly`)
-* `t.write(path, content, dry_run=false)` → `Exit` (`@compensable`; `@readonly` if `dry_run=true`)
-* `t.edit(path, old, new, dry_run=false, all=false)` or atomic multi-hunk `t.edit(path, [{old: ..., new: ...}], dry_run=false)` → compact unified-diff `Lines` (`@compensable`; `@readonly` if `dry_run=true`). All hunks are validated for exact match uniqueness before any bytes are written.
+* `t.sh(cmd, ...)` / `t.bash(cmd, ...)` / `t.zsh(cmd, ...)` (kwargs: `timeout=30s, on_timeout="kill"|"detach", allow_fail=false, undo="..."`) → `Lines` (or `RunningHandle` on detach; prefix with `@ro` or `@irreversible` to override the `@compensable` default). Preflight verifies local shell availability against the caller's forwarded `PATH`. Output per job is capped (`SEKI_MAX_OUTPUT_BYTES`, default `64 MB`).
+* `t.run(cmd, shell="sh"|"bash"|"zsh", timeout=60s, on_timeout="detach")` → `RunningHandle` (detaches immediately if `timeout` is omitted)
+* `t.read(path)` → `Lines` (`@readonly`; captures stdout separately from remote stderr)
+* `t.write(path, content, dry_run=false)` → `Exit` (`@compensable`; `@readonly` if `dry_run=true`; atomic mode-preserving write on local targets, preserving `Lines` trailing newlines)
+* `t.edit(path, old, new, dry_run=false, all=false)` or atomic multi-hunk `t.edit(path, [{old: ..., new: ...}], dry_run=false)` → compact unified-diff `Lines` (`@compensable`; `@readonly` if `dry_run=true`). All hunks are validated for exact match uniqueness before any bytes are written; local edits resolve symlinks before renaming.
 * `t.ls(path=".")` → `Table(name, type, size, mode)` (`@readonly`)
 * `t.glob(pattern)` → `Table(path, type, size)` (`@readonly`, supports `**` and `{a,b}` brace expansion, skips `.git` unless explicitly targeted)
 * `t.grep(pattern, path=".", glob="", context=0, before=0, after=0)` → `Table(path, line, text)` (`@readonly`; `glob` supports `{a,b}` brace expansion; 0 matches returns an empty table with `exit=0`)
-* `t.tools()` → `Table(name, path)` (`@readonly`; probes curated high-leverage CLI binaries installed on the target)
+* `t.tools()` → `Table(name, path)` (`@readonly`; probes available shells `sh`/`bash`/`zsh` and curated high-leverage CLI binaries on the target)
 * `t.cd(dir)` → immutable scoped `Target` (`@readonly`)
 
 ### Background & Timeout Control (`RunningHandle`)
-Timeout policy is declared at creation to avoid wasted follow-up tool calls:
+Job IDs are unique per daemon run (`j<prefix>-N`). Restored job handles from a previous daemon run are marked `lost_on_restart` and rejected rather than reusing another session's ID; `seki stop` terminates all live daemon jobs. Timeout policy is declared at creation to avoid wasted follow-up tool calls:
 ```text
 job = app.run("cargo test --release", timeout=60s, on_timeout="detach")
 ```
@@ -188,7 +189,7 @@ bail("Cannot access prod DB credentials; need read-only DSN.", export={ partial:
 
 ## 7. Compaction, Preflight, Interrupts & Self-Description
 
-* **Chapter-End Compaction (`s1`, `s2`, …):** `compact("summary")` records a numbered chapter summary (`s1`, `s2`, …) covering turns strictly *after* the latest summary up to before the current turn (leaving earlier summaries byte-identical for KV-cache prefix hits), while keeping L2 and raw L3 turns untouched (`l3.search`, `l3.zoom`, `l3.summaries()`). Passing `from="s2"` starts at summary `s2` to roll up `s2..sN` + subsequent turns into a single new summary; `from=N, to=M` selects an explicit turn range. Host clients like `pi` commit these boundaries via native `context_edit` drafts at `turn_end`.
-* **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, immutability, method/verb names with `did you mean` hints, kwarg validation, and static `emit` caps) before executing any statement. Diagnostics are one line, structured, and single-fix.
-* **Interrupts (`SIGINT` / `Esc`):** Cancels the active statement, preserves handles from completed prior lines (roll-forward), and keeps daemon jobs and L2 intact.
-* **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~1,300-token `seki guide` output—zero 25-tool JSON schema overhead.
+* **Chapter-End Compaction (`s1`, `s2`, …):** `compact("summary")` records a numbered chapter summary (`s1`, `s2`, …) covering turns strictly *after* the latest summary up to before the current turn (leaving earlier summaries byte-identical for KV-cache prefix hits), while keeping L2 and raw L3 turns (including emits) untouched (`l3.search`, `l3.zoom`, `l3.summaries()`). Passing `from="s2"` rolls up `s2..sN` + subsequent turns; `from="all"` rolls up all prior chapters. Each `CompactionRecord` deterministically captures a capped snapshot of surviving L2 handles and recipes so the compacted L1 banner tells the model what is still bound without spending model tokens to transcribe names. Host clients like `pi` commit these boundaries via native `context_edit` drafts at `turn_end` while preserving all real user messages verbatim.
+* **Sub-Second Preflight:** Every cell passes static checks (syntax, handle resolution, immutability, local shell availability, method/verb names with single-fix hints, kwarg validation, operator/sort safety, and static `emit` caps) before executing any statement. Diagnostics are one line, structured, and single-fix.
+* **Interrupts (`SIGINT` / `Esc`):** Disconnecting the client socket cancels the active statement's context immediately, terminates the active command's process group (unless `on_timeout="detach"`), preserves handles from completed prior lines (roll-forward), and keeps L2 intact.
+* **Self-Describing Spec (`seki guide`):** The full syntax, types, effect classes, and primitives fit inside a single ~2,000-token `seki guide` output—zero 25-tool JSON schema overhead.

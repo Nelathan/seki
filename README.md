@@ -1,70 +1,94 @@
-![seki — Typed Roll-Forward Agent REPL](https://raw.githubusercontent.com/Nelathan/seki/main/assets/banner.jpg)
+![seki — Agent Orchestration REPL](https://raw.githubusercontent.com/Nelathan/seki/main/assets/banner.jpg)
 
 # seki
 
-**A minimal, typed, roll-forward orchestration REPL for LLM agents operating on
-real systems.**
+**seki is weird on purpose.**
 
-*seki* (堰 / 関) — *weir / dam* (gating the `stdout` firehose into working
-memory) and *checkpoint / barrier* (sub-second preflight checks and explicit
+IPython was shaped around a scientist at a notebook. `seki` replaces the
+bash/IPython tool runtime with a persistent Go daemon and expression REPL
+shaped around how an LLM actually lives: it pays for everything it looks at,
+forgets what it mutated, can't undo the real world, and loses working memory
+when context compacts or a kernel restarts.
+
+*seki* (堰 / 関) — *weir / dam* (gating the `stdout` firehose out of active
+context) and *checkpoint / barrier* (sub-second preflight checks and explicit
 effect boundaries).
 
-`seki` is a standalone Go daemon and expression runtime, not a general-purpose
-programming language or human interactive shell. It replaces stateless `bash` +
-20-tool JSON schemas with a single typed REPL designed around **KV-cache
-stability**, **immutable data handles**, and **roll-forward failure salvage**.
+## Weird on purpose
 
-## Why seki
+| Weird thing | Because the model... |
+|---|---|
+| 1-line receipts instead of raw output | pays for every token it looks at |
+| Immutable bindings (no rebinding) | forgets what it changed, so old summaries stay true |
+| Preflight on the whole cell before execution | pays a full turn for every typo or missing shell |
+| Failures return what survived + committed effects | can't roll back the real world |
+| `compact("...")` as a first-class call | knows best when a thought is finished |
+| Explicit `t.sh` / `t.bash` / `t.zsh` + typed targets | shouldn't guess shells or fight nested SSH escaping |
 
-- **Data Plane ≠ Attention Plane:** Commands bind immutable, typed handles
-  (`Lines`, `Table`, `Record`, `Json`, `RunningHandle`, `Agent`, `Target`) in working
-  memory (L2) and return a one-line metadata receipt to active context (L1).
-  Data enters L1 only through explicit, byte-capped `| emit` or `| peek` projections.
-- **Roll-Forward, Never Fake Rollback:** L2 handles are immutable; external
-  mutations are recorded with declared effect classes (`@readonly`,
-  `@compensable`, `@irreversible`) in a session `effect_log`. When step `k`
-  fails, handles `1..k-1` (plus any non-zero command output) are salvaged so
-  the agent rolls forward without re-fetching completed work.
-- **Typed Capabilities Over Nested Quoting:** Local directories and background
-  jobs compose cleanly as handles; remote SSH, Proxmox CT, and Docker targets
-  (`ssh("pve").ct(104).docker("app")`) are wired and currently experimental.
-- **Agent-Gated DX:** The entire language fits in one ~2,000-token `seki guide`
-  call. Every cell passes sub-second static preflight with single-fix
-  diagnostics before any mutating statement executes.
+Working state lives in the daemon (disk-backed across compaction and restarts)
+so the conversation window becomes disposable instead of acting as RAM.
 
-## Example
+## Example: read once, compact, keep working
 
-One cell searches a 1,500-line log, greps across Go files, runs a failing test
-suite without aborting, and projects only the relevant rows into L1:
+Turn 1 parses a 1,500-line JSONL log into an immutable handle and previews only
+the 3 non-INFO events:
 
 ```text
-logs  = jsonl(local.read("logs/events.jsonl")) | where level != "INFO" | peek 5
-hits  = local.grep("ExpiresAt", path="pkg", glob="*.go")
-test1 = @ro local.exec("go test ./...", allow_fail=true, timeout=60s)
-
-hits  | emit
-test1 | emit
+logs = jsonl(local.read("events.jsonl"))
+errs = logs | where level != "INFO" | peek 5
 ```
 
-Only 1-line receipts and explicit `| peek` / `| emit` projections enter L1:
+Only 1-line receipts and the bounded `| peek` enter context:
 
 ```text
-logs: Table(2 rows: ts, level, service, msg) | exit=0 | 1ms | @readonly
-hits: Table(3 rows: path, line, text) | exit=0 | 70us | @readonly
-test1: Lines(7 lines, 273 B) | exit=1 | 140ms | @readonly
---- emit: peek: jsonl(...) | where level != "INFO" ---
-...
+logs: Table(1,500 rows: level, msg, service, ts) | exit=0 | 93us | @readonly
+errs: Table(3 rows: level, msg, service, ts) | exit=0 | 364us | @readonly
+--- emit: peek: logs | where ---
+level  msg                              service  ts
+-----  -------------------------------  -------  ---------
+ERROR  OutOfMemoryError: heap limit 2G  worker   04:06:52Z
+ERROR  OutOfMemoryError: heap limit 2G  worker   04:16:27Z
+WARN   token near expiry                auth     04:20:04Z
 ```
 
-Surgical, atomic multi-hunk edits work across local or remote targets and
-return a compact diff handle:
+Turn 2 closes the chapter. The model writes only the short summary message;
+`seki` deterministically attaches surviving handles and L3 lookup hints (and
+the `pi` host keeps all user messages verbatim while collapsing intermediate
+tool noise):
 
 ```text
-diff = local.edit("pkg/cache/cache.go", [
-  { old: "time.Now().Add(-s.ttl)", new: "time.Now().Add(s.ttl)" },
-  { old: "return len(s.entries)",  new: "return s.activeLen()" }
-])
-diff | emit
+s1 = compact("Isolated 3 non-INFO events in events.jsonl: two worker OOMs and one auth warning.")
+s1 | emit
+```
+
+```text
+s1: Record(7 fields: id, from_summary, from_turn, to_turn, summary, handles, l3) | exit=0 | 16us | @readonly
+--- emit: s1 ---
+{
+  id: s1,
+  from_summary: ,
+  from_turn: 1,
+  to_turn: 1,
+  summary: Isolated 3 non-INFO events in events.jsonl: two worker OOMs and one auth warning.,
+  handles: { logs: Table(1,500 rows: level, msg, service, ts), errs: Table(3 rows: level, msg, service, ts) },
+  l3: l3.zoom(1, 1) / l3.search("...")
+}
+```
+
+Turn 3 answers a new question from `logs` without re-reading `events.jsonl` —
+the handle is immutable, so it still means exactly what it meant in Turn 1:
+
+```text
+logs | count_by service | emit
+```
+
+```text
+--- emit: logs | count_by service ---
+service  count
+-------  -----
+auth     501
+worker   500
+api      499
 ```
 
 ## Quickstart
@@ -78,45 +102,36 @@ go build -o ~/.local/bin/seki ./cmd/seki
 # Print the self-describing language & runtime guide (~2,000 tokens)
 seki guide
 
+# Check installed shells and curated CLI tools
+seki tools --brief
+
 # Evaluate cells against a persistent session (auto-starts the daemon)
 seki eval --session demo 'files = local.glob("**/*.go"); files | head 5 | emit'
 
-# Reuse bound L2 handles across subsequent turns
+# Reuse bound handles across subsequent turns
 seki eval --session demo 'files | sort size desc | head 3 | emit'
 
-# Inspect local CLI tools, sessions, or stop the daemon
-seki tools --brief
+# Inspect sessions or stop the daemon (stops running background jobs cleanly)
 seki sessions
 seki stop
 ```
 
 ### Use with `pi`
 
-`clients/pi/seki.ts` is a thin extension for
-[`pi`](https://github.com/badlogic/pi-mono) that replaces the default
-`bash`/`read`/`write`/`edit` toolset with a single `seki` tool backed by the
-standalone daemon, injects `seki guide` into the KV-cache-stable system prompt,
-and wires `@irreversible` confirmation prompts. See
+[`clients/pi/seki.ts`](clients/pi/seki.ts) wires `seki` into
+[`pi`](https://github.com/badlogic/pi-mono) as a single tool with `seki guide`
+in the cached system prompt, chapter compaction (`compact(...)` / `/seki-compact`),
+AST-checked `@irreversible` confirmation prompts, and async trunk→branch
+sub-agents (`fork`, `creature`, `recall`). See
 [`clients/pi/README.md`](clients/pi/README.md) for setup.
-
-## Architecture
-
-| Component | Path | Responsibility |
-|---|---|---|
-| CLI | [`cmd/seki/main.go`](cmd/seki/main.go) | `guide`, `tools`, `eval`, `ping`, `daemon`, `sessions`, `stop` |
-| Daemon | [`internal/daemon/`](internal/daemon/daemon.go) | Persistent Unix-socket JSON-RPC server (`~/.seki/daemon.sock`) with per-request `cwd` |
-| Language & Preflight | [`internal/lang/`](internal/lang/parser.go), [`internal/preflight/`](internal/preflight/preflight.go) | Lexer (multiline/raw strings, negative indices), Pratt parser, static validator |
-| Runtime & Store | [`internal/eval/`](internal/eval/eval.go), [`internal/store/`](internal/store/store.go), [`internal/val/`](internal/val/val.go) | Immutable L2 handles & named recipes (`fn`), typed pipelines (`map`/`each`/`where`), roll-forward salvage, `effect_log`, disk spill & restart persistence, L3 archive |
-| Execution Plane | [`internal/exec/`](internal/exec/runner.go) | Composable `local`/`ssh`/`ct`/`docker` targets, `edit`/`grep`/`glob`, supervised `RunningHandle` jobs (`wait_for`, `tail`, `kill`) |
-| `pi` Client | [`clients/pi/`](clients/pi/seki.ts) | Thin TypeScript extension hiding classic tools behind `seki` |
 
 ## Status
 
 Early `v0.2` standalone Go core + `pi` client extension.
 
-- **Implemented:** Persistent daemon & CLI, expression runtime & static preflight, immutable L2 handles & named recipes (`fn`), typed pipelines & decoders (`json`, `jsonl`, `csv`, `tsv`), roll-forward failure salvage, disk-backed session persistence, L3 history & chapter compaction wired into `pi`, supervised background jobs, and async trunk→branch sub-agents.
-- **Experimental / in progress:** Remote `ssh`/`ct`/`docker` target parity, compaction edge cases, and durability/perf hardening tracked in [`docs/PLAN.md`](docs/PLAN.md).
-- **Benchmarks:** Early. On short 3–5 turn tasks `seki` costs about the same as classic tools once the ~2,000-token `seki guide` is included. Longer multi-chapter sessions (where L2 handle reuse across compaction is the actual thesis) are not yet benchmarked.
+- **Working today:** Persistent Go daemon & CLI with per-request `cwd`/`env` forwarding and disconnect cancellation; static preflight (immutability, local shell availability, operator/sort safety, single-fix diagnostics); immutable handles & named recipes (`fn`); typed pipelines & decoders (`json`, `jsonl`, `csv`, `tsv`); atomic multi-hunk `edit` & byte-faithful `read`/`write`; roll-forward failure salvage with `fsync`ed pre-execution `effects.jsonl`; disk-backed session persistence (8 KB content-addressed blob spill, restart-safe job IDs, surfaced recovery warnings); L3 archive (`zoom`/`search` including emits) + chapter compaction preserving user messages verbatim; supervised background jobs; and async trunk→branch sub-agents in `pi`.
+- **Experimental / open in [`docs/PLAN.md`](docs/PLAN.md):** Live SSH / Proxmox CT / Docker end-to-end verification (currently unit-tested via fake `ssh`), trimming `seki guide` below ~2,000 tokens, and whether self-declared `@ro` / `@compensable` annotations earn their syntax tax on shell calls.
+- **Benchmarks:** Not yet published. On short 3–5 turn tasks, `seki` costs roughly the same as classic tools once the ~2,000-token guide is amortized. The real hypothesis — cheaper, safer chapter compaction on long sessions compared against persistent IPython — is still untested.
 
 ## Docs
 

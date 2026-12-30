@@ -84,9 +84,9 @@ c1 = creature(
 
 **Inside `c1` (Worker): Gathers logs, hits an unexpected timeout while running a heavy `journalctl` query**
 ```text
-dlogs = target.exec("docker logs --since 12h app")          # succeeds -> h1: Lines(18,400)
+dlogs = @ro target.sh("docker logs --since 12h app")        # succeeds -> h1: Lines(18,400)
 ooms  = dlogs | where line contains "OutOfMemory" | tail 50 # succeeds -> h2: Lines(12)
-jlogs = target.exec("journalctl -u docker --no-pager")      # hangs past 45s -> detaches
+jlogs = @ro target.sh("journalctl -u docker --no-pager")    # hangs past 45s -> detaches
 ```
 *`c1` times out and terminates cleanly, emitting an automatic `PartialReturn`:*
 * **L1 to Root:** `"c1 timed out on step 3 (journalctl). Salvaged 2 handles; 0 mutating effects committed. RunningHandle j1 detached."`
@@ -95,7 +95,7 @@ jlogs = target.exec("journalctl -u docker --no-pager")      # hangs past 45s -> 
 **Turn 2 (Root): Inspect salvage, kill the hung job, and `recall` `c1` smarter**
 ```text
 c1.salvage.j1.kill()
-emit(c1.salvage.ooms | tail 5)
+c1.salvage.ooms | tail 5 | emit
 ```
 *Root immediately sees the OOM lines in 1 call—`c1`'s work wasn't lost, and `dlogs` was never re-fetched over SSH. Root wants the exact memory cgroup limit from that container, so it wakes `c1` instead of spawning a new agent:*
 ```text
@@ -109,7 +109,7 @@ return_parent(
 )
 ```
 **Turn 3 (Root): Chapter done.**
-Root verifies the fix, applies the config change (`@compensable`), runs a health check, and closes the chapter with `compact(1, 3, "Diagnosed and fixed CT104/app OOM: lowered -Xmx from 3G to 1.5G under 2G cgroup limit.")`. L1 stays tiny, L2 keeps the handles if needed, L3 archives the full trace.
+Root verifies the fix, applies the config change (`@compensable`), runs a health check, and closes the chapter with `compact("Diagnosed and fixed CT104/app OOM: lowered -Xmx from 3G to 1.5G under 2G cgroup limit.")`. L1 stays tiny (user messages stay verbatim, surviving L2 handles are attached deterministically), L2 keeps the handles if needed, and L3 archives the full cell trace (source, receipts, emits, and errors).
 
 ---
 
@@ -119,7 +119,7 @@ Resist the urge to write a custom compiler, a custom terminal emulator, or a swa
 
 1. **Start with the Daemon + L2 Store (Go):** A small standalone process holding an immutable handle table (`id → typed value`), multiplexed SSH/Docker capability wrappers, and `RunningHandle` process supervision with native goroutines and `context.Context`.
 2. **Ship a Tiny Expression Runtime First:** You don't need a full programming language—just immutable bindings, typed `|` pipelines (`where`, `select`, `tail`, `head`, `slice`, `count`, `grep`, `json`, `jsonl`), `?` fallback, `emit`, and capability calls in a small, zero-dependency evaluator with sub-second static preflight.
-3. **Wire It as a Single Tool into `pi`:** Expose one `seki` tool + `seki guide` (~1,500 tokens). Keep your existing `pi` canvas while replacing `bash` + stateless `python3 -c` underneath.
+3. **Wire It as a Single Tool into `pi`:** Expose one `seki` tool + `seki guide` (~2,000 tokens, with trimming tracked in `PLAN.md`). Keep your existing `pi` canvas while replacing `bash` + stateless `python3 -c` underneath.
 4. **Run the Agent-Gated DX Loop:** Run 20 real infra and coding tasks through it. Every single time Opus or Sonnet makes a syntax mistake, guesses a method name wrong, or blows a projection cap, **do not patch the system prompt**—fix the error message, add the alias, or tighten the preflight check until the model stops tripping.
 
 ### Explicit Non-Goals for v0.1

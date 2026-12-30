@@ -1,6 +1,6 @@
 package guide
 
-// Text is the ~1,300-token self-describing v0.2 spec printed by `seki guide`.
+// Text is the ~2,000-token self-describing v0.2 spec printed by `seki guide`.
 // Keep it exact to implemented behavior; never advertise unimplemented calls.
 const Text = `# seki v0.2 — Agent Orchestration REPL Guide
 
@@ -14,8 +14,8 @@ To read data into L1, slice it in L2 and project left-to-right with | emit or | 
 
 ## 1. Statements, Immutable L2 & Named Recipes
 - One or more statements per cell, separated by newlines or ';'.
-- Bind a named handle:   logs = @ro local.exec("dmesg")
-- Unnamed expression:    @ro local.exec("uptime")   # auto-binds h1, h2, ...
+- Bind a named handle:   logs = @ro local.sh("dmesg")
+- Unnamed expression:    @ro local.sh("uptime")   # auto-binds h1, h2, ...
 - Handles are IMMUTABLE. Rebinding an existing name fails preflight; pick a new
   name (e.g. logs_2).
 - Inspect L2 state:      l2.handles() | emit     l2.effects() | emit
@@ -29,24 +29,26 @@ Decoders (Lines/String/Blob -> Record/Table/List): json(x)  jsonl(x)  csv(x)  ts
 
 Field, index & slice access (0-based half-open; negative indices supported):
   rec.field   rec["key"]   lines[0]   lines[-1]   lines[10:30]   lines[-20:]   tbl[0:5]
-  out.stdout  out.stderr             # separate streams on exec/run Lines handles (receipt notes stderr=N)
+  out.stdout  out.stderr             # separate streams on sh/bash/zsh/run Lines handles (receipt notes stderr=N)
 
 ## 3. Typed Capabilities & Effect Annotations
   local                              # pre-bound immutable Target at caller cwd
   sub = local.cd("subdir")           # immutable scoped Target (works local or remote)
-  pve = ssh("pve")                   # multiplexed OpenSSH ControlMaster
-  ct  = pve.ct(104)                  # Proxmox pct exec
-  app = ct.docker("app")             # docker exec
+  pve = ssh("pve")                   # multiplexed OpenSSH ControlMaster (experimental)
+  ct  = pve.ct(104)                  # Proxmox pct exec (experimental)
+  app = ct.docker("app")             # docker exec (experimental)
 
-First-class effect prefixes (default for exec/run/write/edit is @compensable):
-  @ro local.exec("git status")       # @ro / @readonly: skips effect_log (forbidden on write/edit/kill)
-  @irreversible app.exec("rm -rf /tmp/cache")   # prompts host approval gate + permanent audit
+First-class effect prefixes (default for sh/bash/zsh/run/write/edit is @compensable):
+  @ro local.sh("git status")         # @ro / @readonly: self-declared for shell calls; skips effect_log (forbidden on write/edit/kill)
+  @irreversible app.bash("rm -rf /tmp/cache")   # prompts host approval gate + permanent audit
 
 Target methods:
-  t.exec(cmd, timeout=30s, on_timeout="kill"|"detach", allow_fail=false, undo="...")
+  t.sh(cmd, ...) / t.bash(cmd, ...) / t.zsh(cmd, ...)
+      (kwargs: timeout=30s, on_timeout="kill"|"detach", allow_fail=false, undo="...")
       -> Lines (or RunningHandle if timed out with on_timeout="detach")
-      (set allow_fail=true for expected non-zero exits like failing tests so the cell continues)
-  t.run(cmd, timeout=60s, on_timeout="detach")
+      (pick an installed shell from local.tools(); preflight checks local shell availability;
+       set allow_fail=true for expected non-zero exits like failing tests so the cell continues)
+  t.run(cmd, shell="sh"|"bash"|"zsh", timeout=60s, on_timeout="detach")
       -> RunningHandle (detaches immediately if timeout omitted)
   t.read(path)                       -> Lines   (@readonly)
   t.write(path, content, dry_run=false) -> Exit (@compensable; @readonly if dry_run=true)
@@ -56,7 +58,7 @@ Target methods:
   t.glob(pattern)                    -> Table(path, type, size) (@readonly, supports ** and {a,b}, skips .git)
   t.grep(pattern, path=".", glob="", context=0, before=0, after=0)
       -> Table(path, line, text) (@readonly; glob supports {a,b}; 0 matches returns empty Table)
-  t.tools()                          -> Table(name, path) (@readonly; installed CLI tools on target)
+  t.tools()                          -> Table(name, path) (@readonly; installed shells & CLI tools on target)
 
 RunningHandle methods & concurrent combinators (live jobs survive across turns):
   job.status()                       -> Record(id, status, exit_code, duration, bytes)
@@ -90,7 +92,7 @@ Pipeline verbs (both "| tail 20" and "| tail(20)" work):
   count / count_by [col]             count items -> Int; frequency table sorted desc -> Table
   lines / unique / reverse           convert to Lines / deduplicate / reverse
   peek [N]                           project bounded preview (default N=5) to L1 AND pass full value through
-                                     e.g. logs = @ro local.exec("...") | peek 5 keeps full logs in L2
+                                     e.g. logs = @ro local.sh("...") | peek 5 keeps full logs in L2
   emit [max_bytes]                   project value to L1 (default 4096 B, hard cap 65536 B) and pass through
 
 ## 5. Preflight & Roll-Forward Salvage
@@ -120,10 +122,11 @@ Inside a sub-agent (branch -> trunk):
   bail("why blocked / questions", export={...})   # clean early exit; trunk can inspect salvage and recall
 
 ## 7. Cold History (L3) & Chapter Compaction
-  l3.zoom(1, 5) | emit               -> Table(turn, source, receipts, error)
-  l3.search("OOM") | emit            -> Table(turn, source, receipts, error)
-  l3.summaries() | emit              -> Table(id, from_summary, from_turn, to_turn, summary)
+  l3.zoom(1, 5) | emit               -> Table(turn, source, receipts, emits, error)
+  l3.search("OOM") | emit            -> Table(turn, source, receipts, emits, error)
+  l3.summaries() | emit              -> Table(id, from_summary, from_turn, to_turn, handles, summary)
   compact("short chapter summary")                  # after last summary .. before current turn -> s1, s2, ...
   compact("merged summary", from="s2")              # roll up s2..sN + subsequent turns into new summary
-  compact("summary", from=3, to=7)                  # explicit turn range
+  compact("full summary", from="all")               # roll up all prior non-user turns (user messages stay verbatim)
+  (Surviving L2 handles and L3 access hints are attached deterministically to compacted banners.)
 `
