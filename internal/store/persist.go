@@ -22,16 +22,22 @@ const DefaultSessionTTL = 7 * 24 * time.Hour
 
 var safeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
-// SafeSessionDirName maps an arbitrary session ID to a safe directory name.
+// SafeSessionDirName maps an arbitrary session ID to a collision-free,
+// filesystem-safe directory name by combining a sanitized prefix with a short
+// SHA-256 hash of the original ID.
 func SafeSessionDirName(id string) string {
 	if id == "" {
-		return "default"
+		id = "default"
 	}
 	clean := safeIDRe.ReplaceAllString(id, "_")
 	if clean == "" || clean == "." || clean == ".." {
-		return "default"
+		clean = "session"
 	}
-	return clean
+	if len(clean) > 48 {
+		clean = clean[:48]
+	}
+	sum := sha256.Sum256([]byte(id))
+	return clean + "-" + hex.EncodeToString(sum[:4])
 }
 
 type sessionSnapshot struct {
@@ -173,7 +179,15 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 
 	var snap sessionSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		return nil, fmt.Errorf("corrupt session snapshot %s: %w", snapPath, err)
+		// Preserve the damaged snapshot for inspection and keep disk-backed
+		// persistence enabled so subsequent handles are NOT silently lost.
+		backup := fmt.Sprintf("%s.corrupt.%d", snapPath, time.Now().UTC().UnixNano())
+		_ = os.Rename(snapPath, backup)
+		if walEffects, walErr := readEffectLog(dir); walErr == nil && len(walEffects) > 0 {
+			st.effects = walEffects
+		}
+		st.AddWarning(fmt.Sprintf("warning: corrupt session snapshot %s moved to %s (%v); started fresh persistent session", snapPath, filepath.Base(backup), err))
+		return st, nil
 	}
 	st.nextAutoID = snap.NextAutoID
 	st.IsSubAgent = snap.IsSubAgent
@@ -202,7 +216,8 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 	for _, ph := range snap.Handles {
 		v, err := decodeValue(ph.Value, blobsDir)
 		if err != nil {
-			return nil, fmt.Errorf("restore handle %q: %w", ph.Name, err)
+			st.AddWarning(fmt.Sprintf("warning: skipped handle %q during restore: %v", ph.Name, err))
+			continue
 		}
 		var ex *val.ExitVal
 		if ph.Exit != nil {
@@ -230,11 +245,13 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 	for _, pr := range snap.Recipes {
 		cell, err := lang.ParseCell(pr.Source)
 		if err != nil || len(cell.Stmts) != 1 {
-			return nil, fmt.Errorf("restore recipe %q: invalid stored source", pr.Name)
+			st.AddWarning(fmt.Sprintf("warning: skipped recipe %q during restore: invalid stored source", pr.Name))
+			continue
 		}
 		fnStmt, ok := cell.Stmts[0].(*lang.FnStmt)
 		if !ok {
-			return nil, fmt.Errorf("restore recipe %q: expected fn statement", pr.Name)
+			st.AddWarning(fmt.Sprintf("warning: skipped recipe %q during restore: expected fn statement", pr.Name))
+			continue
 		}
 		st.recipes[pr.Name] = &RecipeEntry{
 			Name:      fnStmt.Name,
@@ -372,12 +389,12 @@ func (s *SessionStore) Save() error {
 		a := s.agents[id]
 		var expEnc, salvEnc *encodedValue
 		if a.Export != nil {
-			if ev, _, err := encodeValue(a.Export, "", 0, ""); err == nil {
+			if ev, _, err := encodeValue(a.Export, blobsDir, s.spillBytes, ""); err == nil {
 				expEnc = &ev
 			}
 		}
 		if a.Salvage != nil {
-			if ev, _, err := encodeValue(a.Salvage, "", 0, ""); err == nil {
+			if ev, _, err := encodeValue(a.Salvage, blobsDir, s.spillBytes, ""); err == nil {
 				salvEnc = &ev
 			}
 		}
@@ -565,7 +582,7 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 	case *val.RecordVal:
 		fields := make(map[string]encodedValue, len(x.Fields))
 		for k, fv := range x.Fields {
-			ev, _, err := encodeValue(fv, "", 0, "")
+			ev, _, err := encodeValue(fv, blobsDir, spillBytes, "")
 			if err != nil {
 				return encodedValue{}, "", err
 			}

@@ -169,6 +169,9 @@ func (s *Server) getOrCreateSession(id string) *session {
 		loaded, err := store.OpenSessionStore(id, sessDir, s.SpillBytes)
 		if err == nil {
 			st = loaded
+		} else {
+			st = store.NewSessionStore(id)
+			st.AddWarning(fmt.Sprintf("warning: failed to open session store %s: %v (running in-memory)", sessDir, err))
 		}
 	}
 	if st == nil {
@@ -361,8 +364,16 @@ func (s *Server) dispatch(ctx context.Context, req *Request, writeFrame func(any
 		}
 		res := sess.eval.EvalCellWithCwd(ctx, req.Cell, req.Cwd)
 		sess.eval.OnSpawn = nil
-		_ = sess.store.Save()
+		if err := sess.store.Save(); err != nil {
+			sess.store.AddWarning(fmt.Sprintf("warning: failed to persist session %q: %v", sess.store.ID, err))
+		}
+		warnings := sess.store.DrainWarnings()
 		sess.mu.Unlock()
+
+		receipts := res.Receipts
+		if len(warnings) > 0 {
+			receipts = append(warnings, receipts...)
+		}
 
 		spawns := res.Spawns
 		if req.StreamSpawns && writeFrame != nil {
@@ -372,7 +383,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request, writeFrame func(any
 		resp := Response{
 			OK:           res.Failure == nil,
 			Turn:         res.Turn,
-			Receipts:     res.Receipts,
+			Receipts:     receipts,
 			Emits:        res.Emits,
 			Compactions:  res.Compactions,
 			Spawns:       spawns,

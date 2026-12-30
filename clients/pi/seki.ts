@@ -1051,9 +1051,22 @@ export default function sekiExtension(pi: ExtensionAPI) {
 		// session exit (e.g. `pi --resume`) and queue them for the next turn
 		// without triggering an unprompted LLM call.
 		const sid = sessionIdFor(ctx);
-		const safeSid = sid.replace(/[^a-zA-Z0-9._-]+/g, "_");
-		const persistedSessionFile = path.join(defaultStateDir(), "sessions", safeSid, "session.json");
-		if (fs.existsSync(defaultSockPath()) || fs.existsSync(persistedSessionFile)) {
+		const safePrefix = `${sid.replace(/[^a-zA-Z0-9._-]+/g, "_")}-`;
+		const sessionsRoot = path.join(defaultStateDir(), "sessions");
+		let hasPersistedSession = false;
+		try {
+			if (fs.existsSync(sessionsRoot)) {
+				for (const name of fs.readdirSync(sessionsRoot)) {
+					if (name.startsWith(safePrefix)) {
+						hasPersistedSession = true;
+						break;
+					}
+				}
+			}
+		} catch {
+			// ignore read errors
+		}
+		if (fs.existsSync(defaultSockPath()) || hasPersistedSession) {
 			try {
 				const rec = await daemonRpc({ method: "agent_reconcile", session: sid });
 				if (rec.ok && rec.notification) {

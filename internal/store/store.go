@@ -98,6 +98,29 @@ type SessionStore struct {
 	agents        map[string]*AgentRecord
 	agentOrder    []string
 	returnPayload *ReturnPayload
+	warnings      []string
+}
+
+// AddWarning records a non-fatal persistence/recovery warning surfaced on the next cell receipt.
+func (s *SessionStore) AddWarning(msg string) {
+	if msg == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.warnings = append(s.warnings, msg)
+}
+
+// DrainWarnings returns and clears any pending session warnings.
+func (s *SessionStore) DrainWarnings() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.warnings) == 0 {
+		return nil
+	}
+	out := append([]string(nil), s.warnings...)
+	s.warnings = nil
+	return out
 }
 
 func NewSessionStore(id string) *SessionStore {

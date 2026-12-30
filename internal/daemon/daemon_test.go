@@ -134,8 +134,8 @@ c = compact("initial capture")
 		t.Fatalf("daemon #1 eval failed: err=%v resp=%+v", err, r1)
 	}
 
-	// Verify blob spill file was created under sessions/persist-1/blobs/.
-	blobsDir := filepath.Join(dir, "sessions", "persist-1", "blobs")
+	// Verify blob spill file was created under sessions/<hashed-id>/blobs/.
+	blobsDir := filepath.Join(dir, "sessions", store.SafeSessionDirName("persist-1"), "blobs")
 	blobEntries, err := os.ReadDir(blobsDir)
 	if err != nil || len(blobEntries) == 0 {
 		t.Fatalf("expected spilled blob file in %s, err=%v entries=%d", blobsDir, err, len(blobEntries))
@@ -346,4 +346,82 @@ func TestEffectLogDurableBeforeSave(t *testing.T) {
 	if len(effects) != 1 || effects[0].Action != "write /tmp/x" {
 		t.Fatalf("expected durable effect to survive crash before Save, got %+v", effects)
 	}
+}
+
+func TestSessionNamesDoNotCollideAndCorruptSnapshotWarnsAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "d.sock")
+
+	if store.SafeSessionDirName("p/q") == store.SafeSessionDirName("p_q") {
+		t.Fatalf("expected p/q and p_q to map to distinct directories")
+	}
+
+	cancel1, errCh1 := startTestDaemon(t, sock, dir, 64)
+	defer cancel1()
+
+	// 2.9: Session p/q and p_q must be isolated.
+	if r, err := daemon.Send(sock, daemon.Request{Method: "eval", Session: "p/q", Cell: `secret = "from_slash"`}); err != nil || !r.OK {
+		t.Fatalf("p/q eval failed: err=%v resp=%+v", err, r)
+	}
+	if r, err := daemon.Send(sock, daemon.Request{Method: "eval", Session: "p_q", Cell: `secret | emit`}); err != nil || r.OK {
+		t.Fatalf("expected p_q not to see p/q's handle, got err=%v resp=%+v", err, r)
+	}
+
+	// Create a session with two handles (one small, one spilled) so we can delete one spill blob.
+	if r, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "partial-recover",
+		Cell:    `good = "still_here"; spilled = @ro local.exec("seq 1 80")`,
+	}); err != nil || !r.OK {
+		t.Fatalf("partial-recover setup failed: err=%v resp=%+v", err, r)
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	<-errCh1
+
+	// Delete the spilled blob for partial-recover, and corrupt session.json for corrupt-sess.
+	_ = os.RemoveAll(filepath.Join(dir, "sessions", store.SafeSessionDirName("partial-recover"), "blobs"))
+	corruptDir := filepath.Join(dir, "sessions", store.SafeSessionDirName("corrupt-sess"))
+	_ = os.MkdirAll(corruptDir, 0o700)
+	_ = os.WriteFile(filepath.Join(corruptDir, "session.json"), []byte("{not valid json"), 0o600)
+
+	cancel2, errCh2 := startTestDaemon(t, sock, dir, 64)
+	defer cancel2()
+
+	// 2.8a: Missing spill blob skips only the damaged handle, warns, and keeps `good`.
+	rp, err := daemon.Send(sock, daemon.Request{Method: "eval", Session: "partial-recover", Cell: `good | emit`})
+	if err != nil || !rp.OK || len(rp.Emits) != 1 || rp.Emits[0].Text != "still_here" {
+		t.Fatalf("expected good handle restored despite missing blob, got err=%v resp=%+v", err, rp)
+	}
+	if len(rp.Receipts) == 0 || !strings.Contains(rp.Receipts[0], "warning: skipped handle") {
+		t.Fatalf("expected restore warning in receipts, got %+v", rp.Receipts)
+	}
+
+	// 2.8b: Corrupt session.json warns AND stays disk-backed so new handles persist across restart.
+	rc, err := daemon.Send(sock, daemon.Request{Method: "eval", Session: "corrupt-sess", Cell: `after_corrupt = "saved_ok"`})
+	if err != nil || !rc.OK {
+		t.Fatalf("corrupt-sess eval failed: err=%v resp=%+v", err, rc)
+	}
+	if len(rc.Receipts) == 0 || !strings.Contains(rc.Receipts[0], "warning: corrupt session snapshot") {
+		t.Fatalf("expected corrupt snapshot warning in receipts, got %+v", rc.Receipts)
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	<-errCh2
+
+	// Restart daemon #3 and confirm `after_corrupt` actually persisted!
+	cancel3, errCh3 := startTestDaemon(t, sock, dir, 64)
+	defer cancel3()
+	rc2, err := daemon.Send(sock, daemon.Request{Method: "eval", Session: "corrupt-sess", Cell: `after_corrupt | emit`})
+	if err != nil || !rc2.OK || len(rc2.Emits) != 1 || rc2.Emits[0].Text != "saved_ok" {
+		t.Fatalf("expected new handle after corrupt recovery to persist, got err=%v resp=%+v", err, rc2)
+	}
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	<-errCh3
 }
