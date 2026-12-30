@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -37,26 +36,26 @@ type streamChunk struct {
 
 // Job represents a live or finished background process owned by the daemon.
 type Job struct {
-	mu          sync.RWMutex
-	ID          string
-	Cmd         string
-	TargetDesc  string
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	Status      string // "running", "exited", "killed", "timed_out"
-	ExitCode    int
-	maxBytes    int
-	truncated   bool
-	keepChunks  bool
-	chunkBytes  int
-	buf         bytes.Buffer
-	stdoutBuf   bytes.Buffer
-	stderrBuf   bytes.Buffer
-	chunks      []streamChunk
-	cmd         *exec.Cmd
-	cancel      context.CancelFunc
-	done        chan struct{}
-	notifyCh    chan struct{}
+	mu         sync.RWMutex
+	ID         string
+	Cmd        string
+	TargetDesc string
+	StartedAt  time.Time
+	FinishedAt time.Time
+	Status     string // "running", "exited", "killed", "timed_out"
+	ExitCode   int
+	maxBytes   int
+	truncated  bool
+	keepChunks bool
+	chunkBytes int
+	buf        bytes.Buffer
+	stdoutBuf  bytes.Buffer
+	stderrBuf  bytes.Buffer
+	chunks     []streamChunk
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	done       chan struct{}
+	notifyCh   chan struct{}
 }
 
 func (j *Job) appendOutput(stream string, p []byte) {
@@ -2007,6 +2006,3 @@ func matchSegs(pat, path []string) bool {
 	}
 	return len(path) == 0
 }
-
-// Keep io referenced cleanly if needed later; avoid unused import.
-var _ = io.EOF

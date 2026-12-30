@@ -1110,3 +1110,51 @@ func TestExplicitShellMethodsAndPreflight(t *testing.T) {
 		t.Fatalf("expected preflight unavailable shell diagnostic, got: %+v", resMissing.Failure)
 	}
 }
+
+func TestModelHabitDiagnosticsAndSilentBugFixes(t *testing.T) {
+	ev := newTestEval(t)
+	ctx := context.Background()
+
+	// Seed a Lines handle and a Table handle.
+	setup := ev.EvalCell(ctx, `
+x = @ro local.sh("echo hello")
+tbl = local.ls(".")
+`)
+	if setup.Failure != nil {
+		t.Fatalf("setup failed: %s", setup.Failure.Format())
+	}
+
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		// Two silent wrong answers from review §3.6:
+		{"Lines + String errors instead of joining receipt", `x + " plus footer"`, "cannot concatenate Lines with String"},
+		{"String + Lines errors instead of joining receipt", `"prefix " + x`, "cannot concatenate Lines with String"},
+		{"sort by size rejected with hint", `tbl | sort by size`, "do not write `by` in sort"},
+		{"sort unknown column rejected", `tbl | sort nope`, `unknown sort column "nope"`},
+		{"sort column on Lines rejected", `x | sort nope`, `sort on Lines does not take column "nope"`},
+
+		// Model-habit hints table from review §3.6:
+		{"len(x)", `len(x)`, "x | count"},
+		{"x.head(1)", `x.head(1)`, "x | head"},
+		{"x.count()", `x.count()`, "x | count"},
+		{"| print", `x | print`, `did you mean "emit"`},
+		{"str(x)", `str(x)`, "x | emit"},
+		{"where with and", `x | where line contains "h" and line contains "o"`, "use '&&' instead of 'and'"},
+		{"where with or", `x | where line contains "h" or line contains "z"`, "use '||' instead of 'or'"},
+		{"for loop", `for l in x { l }`, "| map x =>"},
+		{"import json", `import json`, "built in"},
+		{"bare ls", `ls`, "local.ls()"},
+		{"local.append", `local.append("a", "b")`, "read + edit/write"},
+		{"local.exists", `local.exists("a")`, "local.glob"},
+	}
+
+	for _, tc := range cases {
+		res := ev.EvalCell(ctx, tc.code)
+		if res.Failure == nil || !strings.Contains(res.Failure.Error, tc.want) {
+			t.Fatalf("%s (%q): expected error containing %q, got failure=%+v emits=%+v", tc.name, tc.code, tc.want, res.Failure, res.Emits)
+		}
+	}
+}

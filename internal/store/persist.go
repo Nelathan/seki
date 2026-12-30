@@ -124,14 +124,14 @@ type encodedValue struct {
 	StartLine       int                       `json:"start_line,omitempty"`
 	TrailingNewline bool                      `json:"trailing_newline,omitempty"`
 	HasStreams      bool                      `json:"has_streams,omitempty"`
-	Stdout     []string                  `json:"stdout,omitempty"`
-	Stderr     []string                  `json:"stderr,omitempty"`
-	Columns    []string                  `json:"columns,omitempty"`
-	Rows       []map[string]encodedValue `json:"rows,omitempty"`
-	Order      []string                  `json:"order,omitempty"`
-	Fields     map[string]encodedValue   `json:"fields,omitempty"`
-	RawJson    string                    `json:"raw_json,omitempty"`
-	Exit       *persistedExit            `json:"exit,omitempty"`
+	Stdout          []string                  `json:"stdout,omitempty"`
+	Stderr          []string                  `json:"stderr,omitempty"`
+	Columns         []string                  `json:"columns,omitempty"`
+	Rows            []map[string]encodedValue `json:"rows,omitempty"`
+	Order           []string                  `json:"order,omitempty"`
+	Fields          map[string]encodedValue   `json:"fields,omitempty"`
+	RawJson         string                    `json:"raw_json,omitempty"`
+	Exit            *persistedExit            `json:"exit,omitempty"`
 	JobID           string                    `json:"job_id,omitempty"`
 	JobCmd          string                    `json:"job_cmd,omitempty"`
 	JobTarget       string                    `json:"job_target,omitempty"`
@@ -144,13 +144,13 @@ type encodedValue struct {
 	ParentAgent     string                    `json:"parent_agent,omitempty"`
 	AgentTranscript string                    `json:"agent_transcript,omitempty"`
 	Hops            []val.TargetHop           `json:"hops,omitempty"`
-	WorkDir    string                    `json:"work_dir,omitempty"`
-	Str        string                    `json:"str,omitempty"`
-	Int        int64                     `json:"int,omitempty"`
-	Float      float64                   `json:"float,omitempty"`
-	Bool       bool                      `json:"bool,omitempty"`
-	DurationNs int64                     `json:"duration_ns,omitempty"`
-	Items      []encodedValue            `json:"items,omitempty"`
+	WorkDir         string                    `json:"work_dir,omitempty"`
+	Str             string                    `json:"str,omitempty"`
+	Int             int64                     `json:"int,omitempty"`
+	Float           float64                   `json:"float,omitempty"`
+	Bool            bool                      `json:"bool,omitempty"`
+	DurationNs      int64                     `json:"duration_ns,omitempty"`
+	Items           []encodedValue            `json:"items,omitempty"`
 }
 
 // OpenSessionStore creates or reloads a disk-backed SessionStore under dir.

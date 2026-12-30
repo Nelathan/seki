@@ -96,7 +96,7 @@ type Evaluator struct {
 	Store            *store.SessionStore
 	Runner           *exec.Runner
 	Sessions         SessionProvider
-	OnSpawn          func(store.SpawnRequest) // optional hook for streaming mid-cell spawns to host
+	OnSpawn          func(store.SpawnRequest)       // optional hook for streaming mid-cell spawns to host
 	localChildren    map[string]*store.SessionStore // fallback when Sessions is nil (unit tests)
 	currentCwd       string
 	currentEnv       []string
@@ -1498,9 +1498,15 @@ func (ev *Evaluator) evalBinary(ctx context.Context, turn, step int, e *lang.Bin
 	switch e.Op {
 	case "+":
 		if _, isStrL := lv.(*val.StringVal); isStrL {
+			if !isScalarValue(rv) {
+				return nil, nil, ef, nil, effs, fmt.Errorf("cannot concatenate String with %s using '+' (would join receipt text); index lines (e.g. x[0]), pipe with `| map`, or use local.edit", rv.Kind())
+			}
 			return &val.StringVal{V: val.ScalarString(lv) + val.ScalarString(rv)}, nil, ef, nil, effs, nil
 		}
 		if _, isStrR := rv.(*val.StringVal); isStrR {
+			if !isScalarValue(lv) {
+				return nil, nil, ef, nil, effs, fmt.Errorf("cannot concatenate %s with String using '+' (would join receipt text); index lines (e.g. x[0]), pipe with `| map`, or use local.edit", lv.Kind())
+			}
 			return &val.StringVal{V: val.ScalarString(lv) + val.ScalarString(rv)}, nil, ef, nil, effs, nil
 		}
 		if li, ok1 := lv.(*val.IntVal); ok1 {
@@ -1554,6 +1560,15 @@ func (ev *Evaluator) evalBinary(ctx context.Context, turn, step int, e *lang.Bin
 		return &val.BoolVal{V: ok}, nil, ef, nil, effs, nil
 	}
 	return nil, nil, ef, nil, effs, fmt.Errorf("unsupported binary operator %q", e.Op)
+}
+
+func isScalarValue(v val.Value) bool {
+	switch v.(type) {
+	case *val.StringVal, *val.IntVal, *val.FloatVal, *val.BoolVal, *val.DurationVal, *val.NullVal:
+		return true
+	default:
+		return false
+	}
 }
 
 func isTruthy(v val.Value) bool {
@@ -2012,8 +2027,12 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			if id, ok := a.Value.(*lang.IdentExpr); ok {
 				if id.Name == "desc" {
 					desc = true
+				} else if id.Name == "asc" {
+					desc = false
 				} else if col == "" {
 					col = id.Name
+				} else {
+					return nil, val.EffectReadonly, nil, fmt.Errorf("unexpected extra sort argument %q; use `| sort [col] [desc]`", id.Name)
 				}
 			} else if s, ok := a.Value.(*lang.StringLit); ok && col == "" {
 				col = s.Value
@@ -2021,6 +2040,9 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		}
 		switch x := input.(type) {
 		case *val.LinesVal:
+			if col != "" {
+				return nil, val.EffectReadonly, nil, fmt.Errorf("sort on Lines does not take column %q; use `| sort` or `| sort desc`", col)
+			}
 			cp := append([]string(nil), x.Lines...)
 			sort.Slice(cp, func(i, j int) bool {
 				if desc {
@@ -2032,6 +2054,17 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 		case *val.TableVal:
 			if col == "" && len(x.Columns) > 0 {
 				col = x.Columns[0]
+			} else if col != "" {
+				found := false
+				for _, c := range x.Columns {
+					if c == col {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, val.EffectReadonly, nil, fmt.Errorf("unknown sort column %q; available columns: %s", col, strings.Join(x.Columns, ", "))
+				}
 			}
 			cp := append([]map[string]val.Value(nil), x.Rows...)
 			sort.SliceStable(cp, func(i, j int) bool {
@@ -2043,6 +2076,9 @@ func (ev *Evaluator) applyPipeStage(ctx context.Context, turn, step int, input v
 			})
 			return &val.TableVal{Columns: x.Columns, Rows: cp}, val.EffectReadonly, nil, nil
 		case *val.ListVal:
+			if col != "" {
+				return nil, val.EffectReadonly, nil, fmt.Errorf("sort on List does not take column %q; use `| sort` or `| sort desc`", col)
+			}
 			cp := append([]val.Value(nil), x.Items...)
 			sort.SliceStable(cp, func(i, j int) bool {
 				cmp := compareValues(cp[i], cp[j])

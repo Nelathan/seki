@@ -74,6 +74,16 @@ func (p *parser) skipNewlines() {
 func (p *parser) parseStmt() (Stmt, error) {
 	sp := p.peek().Span
 
+	// Agent-gated DX hints for common Python/bash statement habits.
+	if p.peek().Kind == TokIdent && p.peekAt(1).Kind != TokAssign && p.peekAt(1).Kind != TokDot && p.peekAt(1).Kind != TokLParen {
+		switch p.peek().Text {
+		case "for":
+			return nil, fmt.Errorf("%s: seki has no 'for' loops; use `| map x => ...` or `| each x => ...`", sp)
+		case "import":
+			return nil, fmt.Errorf("%s: seki has no 'import' statements; json(), jsonl(), csv(), and tsv() are built in", sp)
+		}
+	}
+
 	// Named L2 recipe definition: `fn name(p1, p2) { ... }`
 	if p.peek().Kind == TokIdent && p.peek().Text == "fn" && p.peekAt(1).Kind == TokIdent && p.peekAt(2).Kind == TokLParen {
 		return p.parseFnStmt()
@@ -286,7 +296,13 @@ func (p *parser) parseOr() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.peek().Kind == TokOr {
+	for {
+		if p.peek().Kind == TokIdent && p.peek().Text == "or" {
+			return nil, fmt.Errorf("%s: use '||' instead of 'or' in boolean expressions", p.peek().Span)
+		}
+		if p.peek().Kind != TokOr {
+			break
+		}
 		tok := p.next()
 		p.skipNewlines()
 		right, err := p.parseAnd()
@@ -303,7 +319,13 @@ func (p *parser) parseAnd() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.peek().Kind == TokAnd {
+	for {
+		if p.peek().Kind == TokIdent && p.peek().Text == "and" {
+			return nil, fmt.Errorf("%s: use '&&' instead of 'and' in boolean expressions", p.peek().Span)
+		}
+		if p.peek().Kind != TokAnd {
+			break
+		}
 		tok := p.next()
 		p.skipNewlines()
 		right, err := p.parseComparison()

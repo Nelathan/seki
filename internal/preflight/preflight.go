@@ -143,6 +143,10 @@ var targetMethodHints = map[string]string{
 	"find":    "glob",
 	"cat":     "read",
 	"dir":     "ls",
+	"append":  "read + edit/write, or local.sh(\"printf ... >> path\")",
+	"exists":  "local.glob(path) or @ro local.sh(\"test -e path\")",
+	"rm":      "local.sh(\"rm ...\")",
+	"mkdir":   "local.sh(\"mkdir -p ...\")",
 }
 
 var pipeVerbHints = map[string]string{
@@ -157,6 +161,9 @@ var pipeVerbHints = map[string]string{
 	"uniq":      "unique",
 	"sed":       "slice",
 	"lines_of":  "lines",
+	"print":     "emit",
+	"show":      "emit",
+	"cat":       "emit",
 }
 
 var builtinHints = map[string]string{
@@ -164,6 +171,8 @@ var builtinHints = map[string]string{
 	"show":     "expr | emit",
 	"emit":     "expr | emit",
 	"peek":     "expr | peek 5",
+	"len":      "x | count",
+	"str":      "x | emit (or x[0] for a line; pass Lines directly to local.write)",
 	"handles":  "l2.handles()",
 	"effects":  "l2.effects()",
 	"bash":     "local.bash(...)",
@@ -175,6 +184,14 @@ var builtinHints = map[string]string{
 	"spawn":    "creature(...) or fork(...)",
 	"subagent": "creature(...) or fork(...)",
 	"return":   "return_parent(...)",
+}
+
+var bareIdentHints = map[string]string{
+	"ls":   "local.ls() or @ro local.sh(\"ls\")",
+	"pwd":  "@ro local.sh(\"pwd\")",
+	"cat":  "local.read(\"path\")",
+	"grep": "local.grep(\"pattern\") or expr | grep \"pattern\"",
+	"find": "local.glob(\"**/*\")",
 }
 
 // Check runs sub-second static validation over a parsed cell against the
@@ -610,6 +627,13 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			// Inside `where`, bare identifiers like `line` or column names are row fields.
 			return "", nil
 		}
+		if hint, ok := bareIdentHints[e.Name]; ok {
+			return "", &Diagnostic{
+				Step:    step,
+				Span:    e.Span,
+				Message: fmt.Sprintf("unbound handle %q; use %s", e.Name, hint),
+			}
+		}
 		return "", &Diagnostic{
 			Step:    step,
 			Span:    e.Span,
@@ -681,10 +705,26 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 			if e.Field == "stdout" || e.Field == "stderr" {
 				return val.KindLines, nil
 			}
+			if validPipeVerbs[e.Field] {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    e.Span,
+					Message: fmt.Sprintf("Lines does not have method .%s(); use a pipe instead: `x | %s ...`", e.Field, e.Field),
+				}
+			}
 			return "", &Diagnostic{
 				Step:    step,
 				Span:    e.Span,
 				Message: fmt.Sprintf("unknown Lines field %q; exec/run Lines handles support .stdout and .stderr (or pipe with '|')", e.Field),
+			}
+		}
+		if objKind == val.KindTable || objKind == val.KindList {
+			if validPipeVerbs[e.Field] {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    e.Span,
+					Message: fmt.Sprintf("%s does not have method .%s(); use a pipe instead: `x | %s ...`", objKind, e.Field, e.Field),
+				}
 			}
 		}
 		return "", nil
@@ -733,6 +773,17 @@ func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipe
 		switch e.Op {
 		case "+", "-", "*", "/":
 			if e.Op == "+" && (lk == val.KindString || rk == val.KindString) {
+				other := rk
+				if rk == val.KindString {
+					other = lk
+				}
+				if other != "" && !isScalarKind(other) {
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    e.Span,
+						Message: fmt.Sprintf("cannot concatenate %s with String using '+' (would join receipt text); index lines (e.g. x[0]), pipe with `| map`, or use local.edit", other),
+					}
+				}
 				return val.KindString, nil
 			}
 			if lk == val.KindFloat || rk == val.KindFloat {
@@ -1229,7 +1280,43 @@ func checkPipe(step int, pipe *lang.PipeExpr, scope map[string]val.HandleMeta, r
 				}
 			}
 			// Preserve curKind through | peek
-		case "sort", "unique", "reverse":
+		case "sort":
+			if len(st.Args) > 2 {
+				return "", &Diagnostic{
+					Step:    step,
+					Span:    st.Span,
+					Message: "sort takes at most [col] [desc], e.g. `| sort size desc`",
+				}
+			}
+			if len(st.Args) >= 1 {
+				if id, ok := st.Args[0].Value.(*lang.IdentExpr); ok && id.Name == "by" {
+					hint := "`| sort <col>`"
+					if len(st.Args) >= 2 {
+						if colID, ok := st.Args[1].Value.(*lang.IdentExpr); ok {
+							hint = fmt.Sprintf("`| sort %s`", colID.Name)
+						}
+					}
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    st.Args[0].Span,
+						Message: fmt.Sprintf("do not write `by` in sort; use %s (or add `desc`)", hint),
+					}
+				}
+			}
+			if len(st.Args) == 2 {
+				dirOK := false
+				if id, ok := st.Args[1].Value.(*lang.IdentExpr); ok && (id.Name == "desc" || id.Name == "asc") {
+					dirOK = true
+				}
+				if !dirOK {
+					return "", &Diagnostic{
+						Step:    step,
+						Span:    st.Args[1].Span,
+						Message: "second argument to sort must be `desc` or `asc`, e.g. `| sort size desc`",
+					}
+				}
+			}
+		case "unique", "reverse":
 			// Preserve curKind
 		}
 	}
@@ -1278,6 +1365,15 @@ func findMutatingMethod(expr lang.Expr) string {
 		return findMutatingMethod(e.Right)
 	}
 	return ""
+}
+
+func isScalarKind(k val.Kind) bool {
+	switch k {
+	case val.KindString, val.KindInt, val.KindFloat, val.KindBool, val.KindDuration, val.KindNull:
+		return true
+	default:
+		return false
+	}
 }
 
 func elemKindFor(collectionKind val.Kind) val.Kind {
