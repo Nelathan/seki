@@ -281,6 +281,121 @@ func Check(cell *lang.Cell, existingHandles map[string]val.HandleMeta, existingR
 	return nil
 }
 
+// DetectIrreversible inspects a parsed cell (and transitively any called named
+// L2 recipes) for `@irreversible` annotations or `.kill(...)` calls. Operating
+// on the AST avoids regex pitfalls with `#` inside strings or hidden recipe calls.
+func DetectIrreversible(cell *lang.Cell, recipeBodies map[string][]lang.Stmt) []string {
+	var reasons []string
+	seen := make(map[string]bool)
+	var walkStmts func(stmts []lang.Stmt, visiting map[string]bool)
+	var walkExpr func(expr lang.Expr, visiting map[string]bool)
+
+	add := func(r string) {
+		if !seen[r] {
+			seen[r] = true
+			reasons = append(reasons, r)
+		}
+	}
+
+	walkExpr = func(expr lang.Expr, visiting map[string]bool) {
+		if expr == nil {
+			return
+		}
+		switch e := expr.(type) {
+		case *lang.EffectExpr:
+			if e.Effect == "@irreversible" {
+				add("@irreversible")
+			}
+			walkExpr(e.Expr, visiting)
+		case *lang.CallExpr:
+			if fe, ok := e.Callee.(*lang.FieldExpr); ok && fe.Field == "kill" {
+				add(".kill()")
+			}
+			if id, ok := e.Callee.(*lang.IdentExpr); ok {
+				if body, exists := recipeBodies[id.Name]; exists && !visiting[id.Name] {
+					visiting[id.Name] = true
+					walkStmts(body, visiting)
+					delete(visiting, id.Name)
+				}
+			}
+			walkExpr(e.Callee, visiting)
+			for _, a := range e.Args {
+				walkExpr(a.Value, visiting)
+			}
+		case *lang.FieldExpr:
+			walkExpr(e.Object, visiting)
+		case *lang.IndexExpr:
+			walkExpr(e.Object, visiting)
+			walkExpr(e.Index, visiting)
+		case *lang.SliceExpr:
+			walkExpr(e.Object, visiting)
+			walkExpr(e.Start, visiting)
+			walkExpr(e.End, visiting)
+		case *lang.BinaryExpr:
+			walkExpr(e.Left, visiting)
+			walkExpr(e.Right, visiting)
+		case *lang.UnaryExpr:
+			walkExpr(e.Expr, visiting)
+		case *lang.FallbackExpr:
+			walkExpr(e.Left, visiting)
+			walkExpr(e.Right, visiting)
+		case *lang.LambdaExpr:
+			walkExpr(e.Body, visiting)
+		case *lang.ListLit:
+			for _, it := range e.Items {
+				walkExpr(it, visiting)
+			}
+		case *lang.RecordLit:
+			for _, ent := range e.Entries {
+				walkExpr(ent.Value, visiting)
+			}
+		case *lang.PipeExpr:
+			walkExpr(e.Input, visiting)
+			for _, st := range e.Stages {
+				for _, a := range st.Args {
+					if (st.Verb == "map" || st.Verb == "each") && a.Name == "" {
+						if id, ok := a.Value.(*lang.IdentExpr); ok {
+							if body, exists := recipeBodies[id.Name]; exists && !visiting[id.Name] {
+								visiting[id.Name] = true
+								walkStmts(body, visiting)
+								delete(visiting, id.Name)
+							}
+						}
+					}
+					walkExpr(a.Value, visiting)
+				}
+			}
+		}
+	}
+
+	walkStmts = func(stmts []lang.Stmt, visiting map[string]bool) {
+		for _, s := range stmts {
+			switch st := s.(type) {
+			case *lang.AssignStmt:
+				walkExpr(st.Expr, visiting)
+			case *lang.ExprStmt:
+				walkExpr(st.Expr, visiting)
+			case *lang.FnStmt:
+				// Defining a recipe does not execute it yet; only calls do.
+			}
+		}
+	}
+
+	// Include recipes defined earlier in the same cell so `fn f() { ... }; f()` is caught.
+	allRecipes := make(map[string][]lang.Stmt, len(recipeBodies))
+	for k, v := range recipeBodies {
+		allRecipes[k] = v
+	}
+	for _, s := range cell.Stmts {
+		if fn, ok := s.(*lang.FnStmt); ok {
+			allRecipes[fn.Name] = fn.Body
+		}
+	}
+	recipeBodies = allRecipes
+	walkStmts(cell.Stmts, map[string]bool{})
+	return reasons
+}
+
 func checkExpr(step int, expr lang.Expr, scope map[string]val.HandleMeta, recipes map[string]int, inWherePredicate bool) (val.Kind, error) {
 	switch e := expr.(type) {
 	case *lang.StringLit:

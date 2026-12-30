@@ -425,3 +425,52 @@ func TestSessionNamesDoNotCollideAndCorruptSnapshotWarnsAndPersists(t *testing.T
 	}
 	<-errCh3
 }
+
+func TestASTIrreversibleCheckHandlesStringsAndRecipes(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "d.sock")
+	cancel, errCh := startTestDaemon(t, sock, dir, 0)
+	defer cancel()
+
+	// Define a recipe containing a kill call.
+	rDef, err := daemon.Send(sock, daemon.Request{
+		Method:  "eval",
+		Session: "gate-test",
+		Cell:    `fn nuke(j) { j.kill() }`,
+	})
+	if err != nil || !rDef.OK {
+		t.Fatalf("define recipe failed: err=%v resp=%+v", err, rDef)
+	}
+
+	cases := []struct {
+		name string
+		cell string
+		want bool
+	}{
+		{"hash inside string before kill", `local.exec("echo #1"); j.kill()`, true},
+		{"recipe calling kill", `nuke(j)`, true},
+		{"explicit @irreversible", `@irreversible local.exec("rm -rf /tmp/x")`, true},
+		{"grep searching for @irreversible literal", `local.grep("@irreversible")`, false},
+		{"comment mentioning .kill()", "# do not call j.kill()\nlocal.ls()", false},
+		{"defining recipe without calling it", `fn killer(x) { @irreversible local.exec(x) }`, false},
+	}
+
+	for _, tc := range cases {
+		resp, err := daemon.Send(sock, daemon.Request{
+			Method:  "check_irreversible",
+			Session: "gate-test",
+			Cell:    tc.cell,
+		})
+		if err != nil || !resp.OK {
+			t.Fatalf("%s: check_irreversible RPC failed: err=%v resp=%+v", tc.name, err, resp)
+		}
+		if resp.Irreversible != tc.want {
+			t.Fatalf("%s: got irreversible=%v (reasons=%v), want %v", tc.name, resp.Irreversible, resp.IrreversibleReasons, tc.want)
+		}
+	}
+
+	if _, err := daemon.Send(sock, daemon.Request{Method: "shutdown"}); err != nil {
+		t.Fatal(err)
+	}
+	<-errCh
+}

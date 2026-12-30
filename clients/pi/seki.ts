@@ -95,11 +95,13 @@ interface SekiResponse {
 	return_status?: string;
 	notification?: string;
 	already_notified?: boolean;
+	irreversible?: boolean;
+	irreversible_reasons?: string[];
 	failure?: FailurePayload;
 }
 
 interface DaemonRequest {
-	method: "ping" | "eval" | "agent_complete" | "agent_reconcile" | "sessions" | "shutdown";
+	method: "ping" | "eval" | "check_irreversible" | "agent_complete" | "agent_reconcile" | "sessions" | "shutdown";
 	session?: string;
 	cell?: string;
 	cwd?: string;
@@ -322,22 +324,23 @@ function formatResponse(resp: SekiResponse): string {
 	return lines.join("\n") || "(ok)";
 }
 
-function stripCommentsAndStrings(cell: string): string {
-	// Replace comments and quoted string contents (including triple-quoted and
-	// backtick raw strings) so grepping for "@irreversible" or ".kill(" inside
-	// strings does not falsely trigger the approval gate.
-	return cell
-		.replace(/#[^\n]*/g, "")
-		.replace(/r?"""[\s\S]*?"""/g, '""')
-		.replace(/r?'''[\s\S]*?'''/g, "''")
-		.replace(/`[\s\S]*?`/g, '""')
-		.replace(/r?"(?:\\.|[^"\\])*"/g, '""')
-		.replace(/r?'(?:\\.|[^'\\])*'/g, "''");
-}
-
-function hasIrreversibleIntent(cell: string): boolean {
-	const cleaned = stripCommentsAndStrings(cell);
-	return /@irreversible\b/.test(cleaned) || /\.kill\s*\(/.test(cleaned);
+async function checkIrreversibleViaDaemon(
+	sessionId: string,
+	cell: string,
+	signal?: AbortSignal,
+): Promise<{ irreversible: boolean; reasons: string[] }> {
+	const resp = await daemonRpc(
+		{
+			method: "check_irreversible",
+			session: sessionId,
+			cell,
+		},
+		signal,
+	);
+	return {
+		irreversible: Boolean(resp.irreversible),
+		reasons: resp.irreversible_reasons ?? [],
+	};
 }
 
 function escapeSekiString(s: string): string {
@@ -688,26 +691,36 @@ export default function sekiExtension(pi: ExtensionAPI) {
 				promptGuidelines: SEKI_PROMPT_GUIDELINES,
 				parameters: SEKI_PARAMS,
 				async execute(_childToolCallId, params: any, signal) {
-					if (hasIrreversibleIntent(params.cell)) {
-						if (snapshot.hasUI) {
-							const ok = await snapshot.ui.confirm(
-								`Approve @irreversible in branch ${spawn.agent_id}?`,
-								String(params.cell).slice(0, 600),
-							);
-							if (!ok) {
+					try {
+						const gate = await checkIrreversibleViaDaemon(spawn.child_session, params.cell, signal);
+						if (gate.irreversible) {
+							if (snapshot.hasUI) {
+								const ok = await snapshot.ui.confirm(
+									`Approve @irreversible in branch ${spawn.agent_id}? (${gate.reasons.join(", ")})`,
+									String(params.cell).slice(0, 600),
+								);
+								if (!ok) {
+									return {
+										content: [{ type: "text", text: "Blocked by user approval gate (@irreversible). Call bail(...) if trunk approval is required." }],
+										details: { blocked: true },
+										isError: true,
+									};
+								}
+							} else {
 								return {
-									content: [{ type: "text", text: "Blocked by user approval gate (@irreversible). Call bail(...) if trunk approval is required." }],
+									content: [{ type: "text", text: "Blocked: @irreversible requires interactive approval; call bail(...) to ask trunk." }],
 									details: { blocked: true },
 									isError: true,
 								};
 							}
-						} else {
-							return {
-								content: [{ type: "text", text: "Blocked: @irreversible requires interactive approval; call bail(...) to ask trunk." }],
-								details: { blocked: true },
-								isError: true,
-							};
 						}
+					} catch {
+						// Fail closed on sub-agent branches if gate check fails.
+						return {
+							content: [{ type: "text", text: "Blocked: unable to verify @irreversible approval gate with daemon." }],
+							details: { blocked: true },
+							isError: true,
+						};
 					}
 
 					try {
@@ -951,21 +964,28 @@ export default function sekiExtension(pi: ExtensionAPI) {
 		promptGuidelines: SEKI_PROMPT_GUIDELINES,
 		parameters: SEKI_PARAMS,
 		async execute(toolCallId, params, signal, _onUpdate, ctx) {
-			if (ctx.hasUI && hasIrreversibleIntent(params.cell)) {
-				const ok = await ctx.ui.confirm(
-					"Approve @irreversible seki cell?",
-					params.cell.slice(0, 600),
-				);
-				if (!ok) {
-					return {
-						content: [{ type: "text", text: "Blocked by user approval gate (@irreversible)." }],
-						details: { blocked: true },
-						isError: true,
-					};
+			const sid = sessionIdFor(ctx);
+			if (ctx.hasUI) {
+				try {
+					const gate = await checkIrreversibleViaDaemon(sid, params.cell, signal);
+					if (gate.irreversible) {
+						const ok = await ctx.ui.confirm(
+							`Approve @irreversible seki cell? (${gate.reasons.join(", ")})`,
+							params.cell.slice(0, 600),
+						);
+						if (!ok) {
+							return {
+								content: [{ type: "text", text: "Blocked by user approval gate (@irreversible)." }],
+								details: { blocked: true },
+								isError: true,
+							};
+						}
+					}
+				} catch {
+					// If daemon check fails, evalCell below will surface the error.
 				}
 			}
 
-			const sid = sessionIdFor(ctx);
 			const cwd = ctx.cwd || process.cwd();
 			let cachedSnapshot: ParentSnapshot | null = null;
 			const dispatchedSpawns = new Set<string>();

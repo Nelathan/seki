@@ -19,13 +19,15 @@ import (
 
 	"github.com/Nelathan/seki/internal/eval"
 	"github.com/Nelathan/seki/internal/exec"
+	"github.com/Nelathan/seki/internal/lang"
+	"github.com/Nelathan/seki/internal/preflight"
 	"github.com/Nelathan/seki/internal/store"
 	"github.com/Nelathan/seki/internal/val"
 )
 
 // Request is a newline-delimited JSON-RPC request over the daemon Unix socket.
 type Request struct {
-	Method        string               `json:"method"`            // "ping", "eval", "agent_complete", "agent_reconcile", "sessions", "shutdown"
+	Method        string               `json:"method"`            // "ping", "eval", "check_irreversible", "agent_complete", "agent_reconcile", "sessions", "shutdown"
 	Session       string               `json:"session,omitempty"` // defaults to "default"
 	Cell          string               `json:"cell,omitempty"`
 	Cwd           string               `json:"cwd,omitempty"` // caller working directory for local()
@@ -64,10 +66,12 @@ type Response struct {
 	Spawns          []store.SpawnRequest     `json:"spawns,omitempty"`
 	Returned        bool                     `json:"returned,omitempty"`
 	ReturnStatus    string                   `json:"return_status,omitempty"`
-	Notification    string                   `json:"notification,omitempty"`
-	AlreadyNotified bool                     `json:"already_notified,omitempty"`
-	Failure         *FailurePayload          `json:"failure,omitempty"`
-	Sessions        []SessionInfo            `json:"sessions,omitempty"`
+	Notification        string                   `json:"notification,omitempty"`
+	AlreadyNotified     bool                     `json:"already_notified,omitempty"`
+	Irreversible        bool                     `json:"irreversible,omitempty"`
+	IrreversibleReasons []string                 `json:"irreversible_reasons,omitempty"`
+	Failure             *FailurePayload          `json:"failure,omitempty"`
+	Sessions            []SessionInfo            `json:"sessions,omitempty"`
 }
 
 type FailurePayload struct {
@@ -401,6 +405,22 @@ func (s *Server) dispatch(ctx context.Context, req *Request, writeFrame func(any
 			}
 		}
 		return resp
+	case "check_irreversible":
+		cell, err := lang.ParseCell(req.Cell)
+		if err != nil {
+			// Let normal eval/preflight report the syntax error cleanly.
+			return Response{OK: true, Irreversible: false}
+		}
+		var bodies map[string][]lang.Stmt
+		if st, ok := s.GetExistingStore(req.Session); ok {
+			bodies = st.RecipeBodies()
+		}
+		reasons := preflight.DetectIrreversible(cell, bodies)
+		return Response{
+			OK:                  true,
+			Irreversible:        len(reasons) > 0,
+			IrreversibleReasons: reasons,
+		}
 	case "agent_complete":
 		return s.handleAgentComplete(req)
 	case "agent_reconcile":

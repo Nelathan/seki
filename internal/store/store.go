@@ -185,6 +185,18 @@ func (s *SessionStore) RecipeArities() map[string]int {
 	return out
 }
 
+// RecipeBodies returns a snapshot of recipe name -> AST body statements for
+// static analysis (such as AST-level @irreversible detection).
+func (s *SessionStore) RecipeBodies() map[string][]lang.Stmt {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]lang.Stmt, len(s.recipes))
+	for k, r := range s.recipes {
+		out[k] = r.Body
+	}
+	return out
+}
+
 // Has reports whether a handle name is already bound in L2.
 func (s *SessionStore) Has(name string) bool {
 	s.mu.RLock()
