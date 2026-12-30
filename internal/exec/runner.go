@@ -869,6 +869,37 @@ func (r *Runner) JobMerge(ids []string, tailN int, stream string) (*val.LinesVal
 	return val.NewLinesFromSlice(lines), nil
 }
 
+// runRemoteStdout executes a command on a non-local target and returns stdout
+// and stderr separately so SSH warnings/banners on stderr never corrupt file
+// reads, edits, or structured directory/search outputs.
+func (r *Runner) runRemoteStdout(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration) (stdout, stderr string, exitCode int, dur time.Duration, err error) {
+	start := time.Now()
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cmd := r.buildCommand(runCtx, target, shellCmd)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	dur = time.Since(start)
+	stdout = outBuf.String()
+	stderr = errBuf.String()
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+		return stdout, stderr, exitCode, dur, runErr
+	}
+	return stdout, stderr, 0, dur, nil
+}
+
 // Read reads a file from target as immutable Lines (@readonly).
 func (r *Runner) Read(ctx context.Context, target *val.TargetVal, path string) (*val.LinesVal, *val.ExitVal, error) {
 	start := time.Now()
@@ -881,11 +912,16 @@ func (r *Runner) Read(ctx context.Context, target *val.TargetVal, path string) (
 		}
 		return val.NewLines(string(data)), &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
-	v, ex, err := r.Exec(ctx, target, "cat -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly, false)
+	stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, "cat -- "+shellQuote(path), 30*time.Second)
+	ex := &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}
 	if err != nil {
-		return nil, ex, err
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, ex, fmt.Errorf("read %s on %s failed: %s", path, target.Describe(), msg)
 	}
-	return v.(*val.LinesVal), ex, nil
+	return val.NewLines(stdout), ex, nil
 }
 
 // EditSpec defines one exact-substring replacement hunk.
@@ -918,12 +954,15 @@ func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, e
 		}
 		raw = string(b)
 	} else {
-		cmd := r.buildCommand(ctx, target, "cat -- "+shellQuote(path))
-		out, err := cmd.CombinedOutput()
+		stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, "cat -- "+shellQuote(path), 30*time.Second)
 		if err != nil {
-			return nil, &val.ExitVal{Code: 1, Duration: time.Since(start), Effect: val.EffectReadonly}, fmt.Errorf("read %s failed: %s", path, strings.TrimSpace(string(out)))
+			msg := strings.TrimSpace(stderr)
+			if msg == "" {
+				msg = err.Error()
+			}
+			return nil, &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}, fmt.Errorf("read %s failed: %s", path, msg)
 		}
-		raw = string(out)
+		raw = stdout
 	}
 
 	// Validate and apply every hunk in memory first (atomic whole-file preflight).
@@ -982,6 +1021,11 @@ func (r *Runner) Edit(ctx context.Context, target *val.TargetVal, path string, e
 
 	if r.isPureLocal(target) {
 		fullPath := resolveLocalPath(target, path)
+		// Resolve symlinks so editing through a symlink updates the target
+		// file instead of replacing the symlink with a regular file.
+		if resolved, err := filepath.EvalSymlinks(fullPath); err == nil {
+			fullPath = resolved
+		}
 		tmpFile, err := os.CreateTemp(filepath.Dir(fullPath), ".seki-edit-*")
 		if err != nil {
 			return nil, nil, err
@@ -1061,8 +1105,13 @@ func (r *Runner) Write(ctx context.Context, target *val.TargetVal, path, content
 	undo := fmt.Sprintf("rm -f %s", shellQuote(path))
 	if r.isPureLocal(target) {
 		fullPath := resolveLocalPath(target, path)
-		if _, err := os.Stat(fullPath); err == nil {
+		var perm os.FileMode = 0o644
+		if info, err := os.Stat(fullPath); err == nil {
 			undo = fmt.Sprintf("restore previous %s", path)
+			perm = info.Mode().Perm()
+			if resolved, err := filepath.EvalSymlinks(fullPath); err == nil {
+				fullPath = resolved
+			}
 		}
 		if dryRun {
 			return &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectReadonly}, undo, nil
@@ -1070,7 +1119,27 @@ func (r *Runner) Write(ctx context.Context, target *val.TargetVal, path, content
 		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			return nil, undo, err
 		}
-		if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+		tmpFile, err := os.CreateTemp(filepath.Dir(fullPath), ".seki-write-*")
+		if err != nil {
+			return nil, undo, err
+		}
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.WriteString(content); err != nil {
+			tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, undo, err
+		}
+		if err := tmpFile.Chmod(perm); err != nil {
+			tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, undo, err
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, undo, err
+		}
+		if err := os.Rename(tmpPath, fullPath); err != nil {
+			_ = os.Remove(tmpPath)
 			return nil, undo, err
 		}
 		return &val.ExitVal{Code: 0, Duration: time.Since(start), Effect: val.EffectCompensable}, undo, nil
@@ -1126,17 +1195,98 @@ func (r *Runner) Ls(ctx context.Context, target *val.TargetVal, path string) (*v
 		}
 		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
-	v, ex, err := r.Exec(ctx, target, "ls -la -- "+shellQuote(path), 30*time.Second, "kill", val.EffectReadonly, false)
+	stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, "LC_ALL=C ls -la -- "+shellQuote(path), 30*time.Second)
+	ex := &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}
 	if err != nil {
-		return nil, ex, err
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, ex, fmt.Errorf("ls %s on %s failed: %s", path, target.Describe(), msg)
 	}
-	lines := v.(*val.LinesVal)
-	cols := []string{"line"}
-	rows := make([]map[string]val.Value, 0, len(lines.Lines))
-	for _, l := range lines.Lines {
-		rows = append(rows, map[string]val.Value{"line": &val.StringVal{V: l}})
-	}
+	cols := []string{"name", "type", "size", "mode"}
+	rows := parsePosixLsOutput(stdout)
 	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
+}
+
+var isoDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+
+// parsePosixLsOutput parses `LC_ALL=C ls -la` lines into the canonical
+// Table(name, type, size, mode) schema matching local Ls.
+func parsePosixLsOutput(stdout string) []map[string]val.Value {
+	var rows []map[string]val.Value
+	for _, line := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
+		if line == "" || strings.HasPrefix(line, "total ") {
+			continue
+		}
+		// Locate whitespace-delimited tokens with byte offsets so filenames
+		// containing spaces are preserved verbatim.
+		type tok struct {
+			s     string
+			start int
+			end   int
+		}
+		var toks []tok
+		i := 0
+		for i < len(line) && len(toks) < 9 {
+			for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+			if i >= len(line) {
+				break
+			}
+			start := i
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+				i++
+			}
+			toks = append(toks, tok{s: line[start:i], start: start, end: i})
+		}
+		if len(toks) < 8 {
+			continue
+		}
+		mode := toks[0].s
+		if len(mode) < 10 {
+			continue
+		}
+		typ := "file"
+		switch mode[0] {
+		case 'd':
+			typ = "dir"
+		case 'l':
+			typ = "symlink"
+		}
+		sz, err := strconv.ParseInt(toks[4].s, 10, 64)
+		if err != nil {
+			continue
+		}
+		// Standard POSIX has 3 date tokens (Mon DD HH:MM|YYYY); ISO format has 2 (YYYY-MM-DD HH:MM).
+		nameTokIdx := 8
+		if isoDateRe.MatchString(toks[5].s) {
+			nameTokIdx = 7
+		}
+		if nameTokIdx >= len(toks) {
+			continue
+		}
+		name := line[toks[nameTokIdx].start:]
+		if typ == "symlink" {
+			if idx := strings.Index(name, " -> "); idx >= 0 {
+				name = name[:idx]
+			}
+		}
+		if name == "." || name == ".." {
+			continue
+		}
+		rows = append(rows, map[string]val.Value{
+			"name": &val.StringVal{V: name},
+			"type": &val.StringVal{V: typ},
+			"size": &val.IntVal{V: sz},
+			"mode": &val.StringVal{V: mode},
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return val.ScalarString(rows[i]["name"]) < val.ScalarString(rows[j]["name"])
+	})
+	return rows
 }
 
 // Glob finds files matching pattern (supporting ** recursion) and returns a
@@ -1202,43 +1352,78 @@ func (r *Runner) Glob(ctx context.Context, target *val.TargetVal, pattern string
 		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
 
-	// Remote glob via find -path / -name.
+	// Remote glob: walk root on the remote host (stdout-only) and apply the
+	// exact same brace-expansion and ** matcher used locally.
 	root, relPat := splitGlobRoot(pattern)
-	namePat := filepath.Base(relPat)
-	cmd := fmt.Sprintf("find %s -name %s -printf '%%p\\t%%y\\t%%s\\n' 2>/dev/null || find %s -name %s",
-		shellQuote(root), shellQuote(namePat), shellQuote(root), shellQuote(namePat))
-	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly, false)
-	if err != nil {
-		return nil, ex, err
+	relPats := expandBraces(relPat)
+	includeGit := strings.Contains(filepath.ToSlash(pattern), ".git")
+	var cmd string
+	if includeGit {
+		cmd = fmt.Sprintf("find %s -printf '%%p\\t%%y\\t%%s\\n' 2>/dev/null || find %s", shellQuote(root), shellQuote(root))
+	} else {
+		cmd = fmt.Sprintf("find %s -name .git -prune -o -printf '%%p\\t%%y\\t%%s\\n' 2>/dev/null || find %s -name .git -prune -o -print", shellQuote(root), shellQuote(root))
 	}
-	lines := v.(*val.LinesVal)
+	stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, cmd, 30*time.Second)
+	ex := &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, ex, fmt.Errorf("glob %s on %s failed: %s", pattern, target.Describe(), msg)
+	}
 	cols := []string{"path", "type", "size"}
-	rows := make([]map[string]val.Value, 0, len(lines.Lines))
-	for _, l := range lines.Lines {
+	var rows []map[string]val.Value
+	normRoot := strings.TrimSuffix(filepath.ToSlash(root), "/")
+	for _, l := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
 		if l == "" {
 			continue
 		}
+		p := l
+		typ := "file"
+		var sz int64
 		parts := strings.Split(l, "\t")
 		if len(parts) == 3 {
-			typ := "file"
-			if parts[1] == "d" {
+			p = parts[0]
+			switch parts[1] {
+			case "d":
 				typ = "dir"
+			case "l":
+				typ = "symlink"
 			}
-			var sz int64
 			fmt.Sscanf(parts[2], "%d", &sz)
-			rows = append(rows, map[string]val.Value{
-				"path": &val.StringVal{V: parts[0]},
-				"type": &val.StringVal{V: typ},
-				"size": &val.IntVal{V: sz},
-			})
-		} else {
-			rows = append(rows, map[string]val.Value{
-				"path": &val.StringVal{V: l},
-				"type": &val.StringVal{V: "file"},
-				"size": &val.IntVal{V: 0},
-			})
 		}
+		pSlash := filepath.ToSlash(p)
+		if pSlash == normRoot || pSlash == "." {
+			continue
+		}
+		rel := pSlash
+		if normRoot == "." {
+			rel = strings.TrimPrefix(pSlash, "./")
+		} else if normRoot == "/" {
+			rel = strings.TrimPrefix(pSlash, "/")
+		} else if strings.HasPrefix(pSlash, normRoot+"/") {
+			rel = strings.TrimPrefix(pSlash, normRoot+"/")
+		}
+		if !includeGit && (rel == ".git" || strings.HasPrefix(rel, ".git/") || strings.Contains(rel, "/.git/")) {
+			continue
+		}
+		if !matchAnyDoubleStar(relPats, rel) {
+			continue
+		}
+		displayPath := pSlash
+		if normRoot == "." {
+			displayPath = strings.TrimPrefix(displayPath, "./")
+		}
+		rows = append(rows, map[string]val.Value{
+			"path": &val.StringVal{V: displayPath},
+			"type": &val.StringVal{V: typ},
+			"size": &val.IntVal{V: sz},
+		})
 	}
+	sort.Slice(rows, func(i, j int) bool {
+		return val.ScalarString(rows[i]["path"]) < val.ScalarString(rows[j]["path"])
+	})
 	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
 }
 
@@ -1370,28 +1555,49 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 		return &val.TableVal{Columns: cols, Rows: rows}, &val.ExitVal{Code: 0, Duration: dur, Effect: val.EffectReadonly}, nil
 	}
 
-	// Remote grep via grep -rnE (exit 1 on 0 matches normalized to empty table).
-	var flags []string
-	flags = append(flags, "-rnE", "--exclude-dir=.git", "-I")
+	// Remote grep: portable across GNU, BSD, and BusyBox/Alpine (avoids GNU-only
+	// --exclude-dir / --include flags), stdout-only so SSH warnings never pollute rows.
+	erePat := goRegexToERE(pattern)
+	var gFlags []string
+	gFlags = append(gFlags, "-nE", "-I")
 	if before > 0 {
-		flags = append(flags, fmt.Sprintf("-B%d", before))
+		gFlags = append(gFlags, fmt.Sprintf("-B%d", before))
 	}
 	if after > 0 {
-		flags = append(flags, fmt.Sprintf("-A%d", after))
+		gFlags = append(gFlags, fmt.Sprintf("-A%d", after))
 	}
+	includeGit := strings.Contains(filepath.ToSlash(searchPath), ".git") || strings.Contains(filepath.ToSlash(globPat), ".git")
+	var findCmd string
+	if includeGit {
+		findCmd = fmt.Sprintf("find %s -type f -print", shellQuote(searchPath))
+	} else {
+		findCmd = fmt.Sprintf("find %s -name .git -prune -o -type f -print", shellQuote(searchPath))
+	}
+	grepLine := fmt.Sprintf("grep %s -- %s \"$f\" /dev/null 2>/dev/null || true", strings.Join(gFlags, " "), shellQuote(erePat))
+	var loopBody string
 	if globPat != "" {
-		for _, gp := range expandBraces(globPat) {
-			flags = append(flags, "--include="+shellQuote(gp))
+		pats := expandBraces(globPat)
+		var conds []string
+		for _, gp := range pats {
+			// Match against basename or full relative path without shell injection.
+			conds = append(conds, fmt.Sprintf("%s|*/%s", shellGlobCasePattern(gp), shellGlobCasePattern(gp)))
 		}
+		loopBody = fmt.Sprintf("case \"$f\" in %s) %s ;; esac", strings.Join(conds, "|"), grepLine)
+	} else {
+		loopBody = grepLine
 	}
-	cmd := fmt.Sprintf("grep %s -- %s %s || true", strings.Join(flags, " "), shellQuote(pattern), shellQuote(searchPath))
-	v, ex, err := r.Exec(ctx, target, cmd, 30*time.Second, "kill", val.EffectReadonly, true)
+	cmd := fmt.Sprintf("%s | while IFS= read -r f; do %s; done", findCmd, loopBody)
+	stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, cmd, 30*time.Second)
+	ex := &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}
 	if err != nil {
-		return nil, ex, err
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, ex, fmt.Errorf("grep on %s failed: %s", target.Describe(), msg)
 	}
-	lines := v.(*val.LinesVal)
 	var rows []map[string]val.Value
-	for _, l := range lines.Lines {
+	for _, l := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
 		if l == "" || l == "--" {
 			continue
 		}
@@ -1404,8 +1610,9 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 		if len(parts) == 3 {
 			ln, err := strconv.Atoi(parts[1])
 			if err == nil {
+				p := strings.TrimPrefix(parts[0], "./")
 				rows = append(rows, map[string]val.Value{
-					"path": &val.StringVal{V: parts[0]},
+					"path": &val.StringVal{V: p},
 					"line": &val.IntVal{V: int64(ln)},
 					"text": &val.StringVal{V: parts[2]},
 				})
@@ -1418,10 +1625,77 @@ func (r *Runner) Grep(ctx context.Context, target *val.TargetVal, pattern, searc
 			"text": &val.StringVal{V: l},
 		})
 	}
-	if ex != nil {
-		ex.Code = 0
-	}
+	ex.Code = 0
 	return &val.TableVal{Columns: cols, Rows: rows}, ex, nil
+}
+
+// goRegexToERE translates common Go/PCRE character class shorthands (\d, \w, \s)
+// into POSIX ERE classes so remote `grep -E` behaves closer to local Go regexp.
+func goRegexToERE(pat string) string {
+	var sb strings.Builder
+	inClass := false
+	for i := 0; i < len(pat); i++ {
+		c := pat[i]
+		if c == '\\' && i+1 < len(pat) {
+			nxt := pat[i+1]
+			switch nxt {
+			case 'd':
+				if inClass {
+					sb.WriteString("[:digit:]")
+				} else {
+					sb.WriteString("[0-9]")
+				}
+				i++
+				continue
+			case 'w':
+				if inClass {
+					sb.WriteString("[:alnum:]_")
+				} else {
+					sb.WriteString("[[:alnum:]_]")
+				}
+				i++
+				continue
+			case 's':
+				if inClass {
+					sb.WriteString("[:space:]")
+				} else {
+					sb.WriteString("[[:space:]]")
+				}
+				i++
+				continue
+			}
+			sb.WriteByte(c)
+			sb.WriteByte(nxt)
+			i++
+			continue
+		}
+		if c == '[' && !inClass {
+			inClass = true
+		} else if c == ']' && inClass {
+			inClass = false
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
+}
+
+// shellGlobCasePattern quotes literal characters for POSIX sh `case` while
+// preserving `*` and `?` glob wildcards.
+func shellGlobCasePattern(pat string) string {
+	var sb strings.Builder
+	for i := 0; i < len(pat); i++ {
+		switch pat[i] {
+		case '*', '?':
+			sb.WriteByte(pat[i])
+		case '\'':
+			sb.WriteString(`'\''`)
+		default:
+			sb.WriteByte('\'')
+			sb.WriteByte(pat[i])
+			sb.WriteByte('\'')
+		}
+	}
+	return sb.String()
 }
 
 // splitGlobRoot splits a pattern into the longest non-wildcard directory prefix

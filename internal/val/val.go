@@ -71,12 +71,13 @@ func (b *BlobVal) Project() []byte { return b.Data }
 func (*BlobVal) isValue()          {}
 
 type LinesVal struct {
-	Lines      []string
-	Bytes      int
-	StartLine  int // 1-based origin line number; 0 or 1 means line 1
-	HasStreams bool
-	Stdout     []string
-	Stderr     []string
+	Lines           []string
+	Bytes           int
+	StartLine       int // 1-based origin line number; 0 or 1 means line 1
+	TrailingNewline bool
+	HasStreams      bool
+	Stdout          []string
+	Stderr          []string
 }
 
 func splitRawLines(raw string) []string {
@@ -91,18 +92,23 @@ func NewLines(raw string) *LinesVal {
 	if raw == "" {
 		return &LinesVal{Lines: nil, Bytes: 0}
 	}
-	return &LinesVal{Lines: splitRawLines(raw), Bytes: len(raw)}
+	return &LinesVal{
+		Lines:           splitRawLines(raw),
+		Bytes:           len(raw),
+		TrailingNewline: strings.HasSuffix(raw, "\n"),
+	}
 }
 
 // NewExecLines creates a LinesVal preserving combined arrival-order output
 // alongside separate stdout and stderr views for `.stdout` / `.stderr` access.
 func NewExecLines(combined, stdout, stderr string) *LinesVal {
 	return &LinesVal{
-		Lines:      splitRawLines(combined),
-		Bytes:      len(combined),
-		HasStreams: true,
-		Stdout:     splitRawLines(stdout),
-		Stderr:     splitRawLines(stderr),
+		Lines:           splitRawLines(combined),
+		Bytes:           len(combined),
+		TrailingNewline: strings.HasSuffix(combined, "\n"),
+		HasStreams:      true,
+		Stdout:          splitRawLines(stdout),
+		Stderr:          splitRawLines(stderr),
 	}
 }
 
@@ -142,6 +148,19 @@ func (l *LinesVal) Summary() string {
 }
 func (l *LinesVal) Project() []byte {
 	return []byte(strings.Join(l.Lines, "\n"))
+}
+
+// RawBytes returns the byte-faithful file/stream content, preserving a trailing
+// newline when present so `local.write("g", local.read("f"))` does not alter f.
+func (l *LinesVal) RawBytes() []byte {
+	if len(l.Lines) == 0 {
+		return nil
+	}
+	s := strings.Join(l.Lines, "\n")
+	if l.TrailingNewline {
+		s += "\n"
+	}
+	return []byte(s)
 }
 func (*LinesVal) isValue() {}
 

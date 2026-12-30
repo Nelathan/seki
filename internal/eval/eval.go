@@ -1284,7 +1284,12 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			return nil, nil, val.EffectCompensable, nil, effs, fmt.Errorf("target.write(path, content) requires path and content")
 		}
 		path := val.ScalarString(pos[0])
-		content := string(pos[1].Project())
+		var content string
+		if lv, ok := pos[1].(*val.LinesVal); ok {
+			content = string(lv.RawBytes())
+		} else {
+			content = string(pos[1].Project())
+		}
 		dryRun := false
 		if dr, ok := kw["dry_run"]; ok {
 			if bv, ok := dr.(*val.BoolVal); ok {

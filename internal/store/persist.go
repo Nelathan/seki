@@ -100,22 +100,24 @@ type persistedRecipe struct {
 }
 
 type spilledLinesPayload struct {
-	Lines      []string `json:"lines"`
-	Bytes      int      `json:"bytes"`
-	StartLine  int      `json:"start_line,omitempty"`
-	HasStreams bool     `json:"has_streams,omitempty"`
-	Stdout     []string `json:"stdout,omitempty"`
-	Stderr     []string `json:"stderr,omitempty"`
+	Lines           []string `json:"lines"`
+	Bytes           int      `json:"bytes"`
+	StartLine       int      `json:"start_line,omitempty"`
+	TrailingNewline bool     `json:"trailing_newline,omitempty"`
+	HasStreams      bool     `json:"has_streams,omitempty"`
+	Stdout          []string `json:"stdout,omitempty"`
+	Stderr          []string `json:"stderr,omitempty"`
 }
 
 type encodedValue struct {
-	Kind       val.Kind                  `json:"kind"`
-	SpillFile  string                    `json:"spill_file,omitempty"`
-	DataB64    string                    `json:"data_b64,omitempty"`
-	Lines      []string                  `json:"lines,omitempty"`
-	Bytes      int                       `json:"bytes,omitempty"`
-	StartLine  int                       `json:"start_line,omitempty"`
-	HasStreams bool                      `json:"has_streams,omitempty"`
+	Kind            val.Kind                  `json:"kind"`
+	SpillFile       string                    `json:"spill_file,omitempty"`
+	DataB64         string                    `json:"data_b64,omitempty"`
+	Lines           []string                  `json:"lines,omitempty"`
+	Bytes           int                       `json:"bytes,omitempty"`
+	StartLine       int                       `json:"start_line,omitempty"`
+	TrailingNewline bool                      `json:"trailing_newline,omitempty"`
+	HasStreams      bool                      `json:"has_streams,omitempty"`
 	Stdout     []string                  `json:"stdout,omitempty"`
 	Stderr     []string                  `json:"stderr,omitempty"`
 	Columns    []string                  `json:"columns,omitempty"`
@@ -517,12 +519,13 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 				}
 			}
 			raw, err := json.Marshal(spilledLinesPayload{
-				Lines:      x.Lines,
-				Bytes:      x.Bytes,
-				StartLine:  x.StartLine,
-				HasStreams: x.HasStreams,
-				Stdout:     x.Stdout,
-				Stderr:     x.Stderr,
+				Lines:           x.Lines,
+				Bytes:           x.Bytes,
+				StartLine:       x.StartLine,
+				TrailingNewline: x.TrailingNewline,
+				HasStreams:      x.HasStreams,
+				Stdout:          x.Stdout,
+				Stderr:          x.Stderr,
 			})
 			if err != nil {
 				return encodedValue{}, "", err
@@ -531,16 +534,17 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 			if err != nil {
 				return encodedValue{}, "", err
 			}
-			return encodedValue{Kind: val.KindLines, SpillFile: sf, Bytes: x.Bytes, StartLine: x.StartLine}, sf, nil
+			return encodedValue{Kind: val.KindLines, SpillFile: sf, Bytes: x.Bytes, StartLine: x.StartLine, TrailingNewline: x.TrailingNewline}, sf, nil
 		}
 		return encodedValue{
-			Kind:       val.KindLines,
-			Lines:      x.Lines,
-			Bytes:      x.Bytes,
-			StartLine:  x.StartLine,
-			HasStreams: x.HasStreams,
-			Stdout:     x.Stdout,
-			Stderr:     x.Stderr,
+			Kind:            val.KindLines,
+			Lines:           x.Lines,
+			Bytes:           x.Bytes,
+			StartLine:       x.StartLine,
+			TrailingNewline: x.TrailingNewline,
+			HasStreams:      x.HasStreams,
+			Stdout:          x.Stdout,
+			Stderr:          x.Stderr,
 		}, "", nil
 
 	case *val.TableVal:
@@ -661,21 +665,23 @@ func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
 				return nil, err
 			}
 			return &val.LinesVal{
-				Lines:      p.Lines,
-				Bytes:      p.Bytes,
-				StartLine:  p.StartLine,
-				HasStreams: p.HasStreams,
-				Stdout:     p.Stdout,
-				Stderr:     p.Stderr,
+				Lines:           p.Lines,
+				Bytes:           p.Bytes,
+				StartLine:       p.StartLine,
+				TrailingNewline: p.TrailingNewline,
+				HasStreams:      p.HasStreams,
+				Stdout:          p.Stdout,
+				Stderr:          p.Stderr,
 			}, nil
 		}
 		return &val.LinesVal{
-			Lines:      ev.Lines,
-			Bytes:      ev.Bytes,
-			StartLine:  ev.StartLine,
-			HasStreams: ev.HasStreams,
-			Stdout:     ev.Stdout,
-			Stderr:     ev.Stderr,
+			Lines:           ev.Lines,
+			Bytes:           ev.Bytes,
+			StartLine:       ev.StartLine,
+			TrailingNewline: ev.TrailingNewline,
+			HasStreams:      ev.HasStreams,
+			Stdout:          ev.Stdout,
+			Stderr:          ev.Stderr,
 		}, nil
 
 	case val.KindTable:

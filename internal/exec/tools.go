@@ -2,6 +2,7 @@ package exec
 
 import (
 	"context"
+	"fmt"
 	osexec "os/exec"
 	"strings"
 	"time"
@@ -85,17 +86,20 @@ func (r *Runner) Tools(ctx context.Context, target *val.TargetVal) (*val.TableVa
 	}
 
 	probe := "for t in " + strings.Join(CuratedTools, " ") + `; do p=$(command -v "$t" 2>/dev/null) && printf '%s\t%s\n' "$t" "$p"; done; true`
-	v, ex, err := r.Exec(ctx, target, probe, 15*time.Second, "kill", val.EffectReadonly, false)
+	stdout, stderr, code, dur, err := r.runRemoteStdout(ctx, target, probe, 15*time.Second)
+	ex := &val.ExitVal{Code: code, Duration: dur, Effect: val.EffectReadonly}
 	if err != nil {
-		return nil, ex, err
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, ex, fmt.Errorf("tools probe on %s failed: %s", target.Describe(), msg)
 	}
 	var found []ToolInfo
-	if lv, ok := v.(*val.LinesVal); ok {
-		for _, line := range lv.Lines {
-			name, path, ok := strings.Cut(line, "\t")
-			if ok && name != "" && path != "" {
-				found = append(found, ToolInfo{Name: name, Path: path})
-			}
+	for _, line := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
+		name, path, ok := strings.Cut(line, "\t")
+		if ok && name != "" && path != "" {
+			found = append(found, ToolInfo{Name: name, Path: path})
 		}
 	}
 	return toolsTable(found), ex, nil
