@@ -320,3 +320,30 @@ func TestClientDisconnectCancelsActiveCommand(t *testing.T) {
 		t.Fatalf("daemon error: %v", err)
 	}
 }
+
+func TestEffectLogDurableBeforeSave(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions", "crash-sess")
+
+	st, err := store.OpenSessionStore("crash-sess", sessDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate logging a mutating effect before execution and crashing BEFORE st.Save() runs.
+	if _, err := st.LogEffect(1, 1, "@compensable", "write /tmp/x", "rm /tmp/x"); err != nil {
+		t.Fatalf("LogEffect failed: %v", err)
+	}
+	// Confirm session.json does not exist yet, while effects.jsonl does.
+	if _, err := os.Stat(filepath.Join(sessDir, "session.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no session.json yet")
+	}
+
+	reopened, err := store.OpenSessionStore("crash-sess", sessDir, 0)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	effects := reopened.ListEffects()
+	if len(effects) != 1 || effects[0].Action != "write /tmp/x" {
+		t.Fatalf("expected durable effect to survive crash before Save, got %+v", effects)
+	}
+}

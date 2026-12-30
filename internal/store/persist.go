@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Nelathan/seki/internal/lang"
@@ -157,6 +159,11 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 	raw, err := os.ReadFile(snapPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// Even if session.json was never written (e.g. daemon crashed on
+			// turn 1 mid-cell), replay any durable pre-execution effects.jsonl.
+			if walEffects, walErr := readEffectLog(dir); walErr == nil && len(walEffects) > 0 {
+				st.effects = walEffects
+			}
 			return st, nil
 		}
 		return nil, err
@@ -172,6 +179,20 @@ func OpenSessionStore(id, dir string, spillBytes int) (*SessionStore, error) {
 	st.AgentID = snap.AgentID
 	st.nextAgentID = snap.NextAgentID
 	st.effects = append([]EffectEntry(nil), snap.Effects...)
+	if walEffects, walErr := readEffectLog(dir); walErr == nil && len(walEffects) > 0 {
+		maxSeq := 0
+		for _, e := range st.effects {
+			if e.Seq > maxSeq {
+				maxSeq = e.Seq
+			}
+		}
+		for _, e := range walEffects {
+			if e.Seq > maxSeq {
+				st.effects = append(st.effects, e)
+				maxSeq = e.Seq
+			}
+		}
+	}
 	st.turns = append([]TurnRecord(nil), snap.Turns...)
 	st.compactions = append([]CompactionRecord(nil), snap.Compactions...)
 
@@ -396,6 +417,55 @@ func (s *SessionStore) Save() error {
 		return err
 	}
 	return os.Rename(tmpPath, finalPath)
+}
+
+func appendEffectLog(dir string, e EffectEntry) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	line, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	f, err := os.OpenFile(filepath.Join(dir, "effects.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func readEffectLog(dir string) ([]EffectEntry, error) {
+	f, err := os.Open(filepath.Join(dir, "effects.jsonl"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var out []EffectEntry
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var e EffectEntry
+		if err := json.Unmarshal([]byte(line), &e); err == nil {
+			out = append(out, e)
+		}
+	}
+	return out, sc.Err()
 }
 
 func writeSpillBlob(blobsDir, ext string, payload []byte) (string, error) {

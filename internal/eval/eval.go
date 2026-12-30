@@ -1268,7 +1268,10 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			cls = val.EffectIrreversible
 		}
 		if !dryRun {
-			ef := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("edit %s on %s (%d hunk(s))", path, target.Describe(), len(edits)), fmt.Sprintf("git checkout -- %s", path))
+			ef, err := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("edit %s on %s (%d hunk(s))", path, target.Describe(), len(edits)), fmt.Sprintf("git checkout -- %s", path))
+			if err != nil {
+				return nil, nil, cls, nil, effs, err
+			}
 			effs = append(effs, ef)
 		}
 		diffLines, ex, err := ev.Runner.Edit(ctx, target, path, edits, replaceAll, dryRun)
@@ -1295,7 +1298,10 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			cls = val.EffectIrreversible
 		}
 		if !dryRun {
-			ef := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("write %s on %s (%d B)", path, target.Describe(), len(content)), fmt.Sprintf("restore/rm %s", path))
+			ef, err := ev.Store.LogEffect(turn, step, cls, fmt.Sprintf("write %s on %s (%d B)", path, target.Describe(), len(content)), fmt.Sprintf("restore/rm %s", path))
+			if err != nil {
+				return nil, nil, cls, nil, effs, err
+			}
 			effs = append(effs, ef)
 		}
 		ex, _, err := ev.Runner.Write(ctx, target, path, content, dryRun)
@@ -1338,7 +1344,10 @@ func (ev *Evaluator) evalTargetMethod(ctx context.Context, turn, step int, targe
 			if uv, ok := kw["undo"]; ok {
 				undo = val.ScalarString(uv)
 			}
-			ef := ev.Store.LogEffect(turn, step, effect, fmt.Sprintf("%s on %s: %s", method, target.Describe(), cmdStr), undo)
+			ef, err := ev.Store.LogEffect(turn, step, effect, fmt.Sprintf("%s on %s: %s", method, target.Describe(), cmdStr), undo)
+			if err != nil {
+				return nil, nil, effect, nil, effs, err
+			}
 			effs = append(effs, ef)
 		}
 		var v val.Value
@@ -1412,7 +1421,10 @@ func (ev *Evaluator) evalJobMethod(ctx context.Context, turn, step int, job *val
 		rec, err := ev.Runner.JobWaitFor(ctx, job.ID, val.ScalarString(pos[0]), timeout)
 		return rec, nil, val.EffectReadonly, nil, effs, err
 	case "kill":
-		ef := ev.Store.LogEffect(turn, step, val.EffectIrreversible, fmt.Sprintf("kill job %s (%s)", job.ID, job.Cmd), "")
+		ef, err := ev.Store.LogEffect(turn, step, val.EffectIrreversible, fmt.Sprintf("kill job %s (%s)", job.ID, job.Cmd), "")
+		if err != nil {
+			return nil, nil, val.EffectIrreversible, nil, effs, err
+		}
 		effs = append(effs, ef)
 		ex, err := ev.Runner.JobKill(job.ID)
 		return ex, ex, val.EffectIrreversible, nil, effs, err

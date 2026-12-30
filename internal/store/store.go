@@ -244,7 +244,9 @@ func (s *SessionStore) ListHandles() []*HandleEntry {
 }
 
 // LogEffect appends a mutating effect entry BEFORE execution per SPEC.md §4.
-func (s *SessionStore) LogEffect(cellTurn, step int, class val.EffectClass, action, undo string) EffectEntry {
+// For disk-backed sessions, it appends and fsyncs to effects.jsonl immediately
+// so the audit entry survives a mid-cell daemon crash before Save() runs.
+func (s *SessionStore) LogEffect(cellTurn, step int, class val.EffectClass, action, undo string) (EffectEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := EffectEntry{
@@ -256,8 +258,13 @@ func (s *SessionStore) LogEffect(cellTurn, step int, class val.EffectClass, acti
 		Undo:      undo,
 		Timestamp: time.Now().UTC(),
 	}
+	if s.dir != "" {
+		if err := appendEffectLog(s.dir, e); err != nil {
+			return EffectEntry{}, fmt.Errorf("persist effect_log before execution: %w", err)
+		}
+	}
 	s.effects = append(s.effects, e)
-	return e
+	return e, nil
 }
 
 // ListEffects returns a copy of the session's append-only effect_log.
