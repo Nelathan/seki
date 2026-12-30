@@ -17,7 +17,7 @@ import (
 	"github.com/Nelathan/seki/internal/val"
 )
 
-const DefaultSpillBytes = 256 * 1024 // 256 KB
+const DefaultSpillBytes = 8 * 1024 // 8 KB: keeps session.json small in long sessions
 const DefaultSessionTTL = 7 * 24 * time.Hour
 
 var safeIDRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -591,6 +591,18 @@ func encodeValue(v val.Value, blobsDir string, spillBytes int, existingSpill str
 		return encodedValue{Kind: val.KindRecord, Order: x.Order, Fields: fields}, "", nil
 
 	case *val.JsonVal:
+		if spillBytes > 0 && len(x.Raw) >= spillBytes && blobsDir != "" {
+			if existingSpill != "" {
+				if _, err := os.Stat(filepath.Join(blobsDir, existingSpill)); err == nil {
+					return encodedValue{Kind: val.KindJson, SpillFile: existingSpill, Bytes: len(x.Raw)}, existingSpill, nil
+				}
+			}
+			sf, err := writeSpillBlob(blobsDir, ".json", x.Raw)
+			if err != nil {
+				return encodedValue{}, "", err
+			}
+			return encodedValue{Kind: val.KindJson, SpillFile: sf, Bytes: len(x.Raw)}, sf, nil
+		}
 		return encodedValue{Kind: val.KindJson, RawJson: string(x.Raw)}, "", nil
 
 	case *val.ExitVal:
@@ -728,6 +740,13 @@ func decodeValue(ev encodedValue, blobsDir string) (val.Value, error) {
 		return val.NewRecord(ev.Order, fields), nil
 
 	case val.KindJson:
+		if ev.SpillFile != "" {
+			raw, err := os.ReadFile(filepath.Join(blobsDir, filepath.Base(ev.SpillFile)))
+			if err != nil {
+				return nil, err
+			}
+			return val.NewJson(raw)
+		}
 		return val.NewJson([]byte(ev.RawJson))
 
 	case val.KindExit:

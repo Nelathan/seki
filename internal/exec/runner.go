@@ -23,6 +23,11 @@ import (
 	"github.com/Nelathan/seki/internal/val"
 )
 
+const (
+	DefaultMaxJobBytes   = 64 * 1024 * 1024 // 64 MB per job stream cap
+	DefaultMaxChunkBytes = 4 * 1024 * 1024  // 4 MB merge chunk ring cap
+)
+
 type streamChunk struct {
 	ts     time.Time
 	seq    uint64
@@ -32,39 +37,60 @@ type streamChunk struct {
 
 // Job represents a live or finished background process owned by the daemon.
 type Job struct {
-	mu         sync.RWMutex
-	ID         string
-	Cmd        string
-	TargetDesc string
-	StartedAt  time.Time
-	FinishedAt time.Time
-	Status     string // "running", "exited", "killed", "timed_out"
-	ExitCode   int
-	buf        bytes.Buffer
-	stdoutBuf  bytes.Buffer
-	stderrBuf  bytes.Buffer
-	chunks     []streamChunk
-	cmd        *exec.Cmd
-	cancel     context.CancelFunc
-	done       chan struct{}
-	notifyCh   chan struct{}
+	mu          sync.RWMutex
+	ID          string
+	Cmd         string
+	TargetDesc  string
+	StartedAt   time.Time
+	FinishedAt  time.Time
+	Status      string // "running", "exited", "killed", "timed_out"
+	ExitCode    int
+	maxBytes    int
+	truncated   bool
+	keepChunks  bool
+	chunkBytes  int
+	buf         bytes.Buffer
+	stdoutBuf   bytes.Buffer
+	stderrBuf   bytes.Buffer
+	chunks      []streamChunk
+	cmd         *exec.Cmd
+	cancel      context.CancelFunc
+	done        chan struct{}
+	notifyCh    chan struct{}
 }
 
 func (j *Job) appendOutput(stream string, p []byte) {
 	now := time.Now().UTC()
 	j.mu.Lock()
-	j.buf.Write(p)
-	if stream == "stderr" {
-		j.stderrBuf.Write(p)
+	if j.maxBytes <= 0 || j.buf.Len() < j.maxBytes {
+		toWrite := p
+		if j.maxBytes > 0 && j.buf.Len()+len(toWrite) > j.maxBytes {
+			rem := j.maxBytes - j.buf.Len()
+			toWrite = toWrite[:rem]
+			j.truncated = true
+		}
+		j.buf.Write(toWrite)
+		if stream == "stderr" {
+			j.stderrBuf.Write(toWrite)
+		} else {
+			j.stdoutBuf.Write(toWrite)
+		}
+		if j.keepChunks && len(toWrite) > 0 {
+			j.chunks = append(j.chunks, streamChunk{
+				ts:     now,
+				seq:    uint64(len(j.chunks)),
+				stream: stream,
+				text:   string(toWrite),
+			})
+			j.chunkBytes += len(toWrite)
+			for j.chunkBytes > DefaultMaxChunkBytes && len(j.chunks) > 1 {
+				j.chunkBytes -= len(j.chunks[0].text)
+				j.chunks = j.chunks[1:]
+			}
+		}
 	} else {
-		j.stdoutBuf.Write(p)
+		j.truncated = true
 	}
-	j.chunks = append(j.chunks, streamChunk{
-		ts:     now,
-		seq:    uint64(len(j.chunks)),
-		stream: stream,
-		text:   string(p),
-	})
 	if j.notifyCh != nil {
 		close(j.notifyCh)
 		j.notifyCh = make(chan struct{})
@@ -72,7 +98,7 @@ func (j *Job) appendOutput(stream string, p []byte) {
 	j.mu.Unlock()
 }
 
-func (j *Job) outputAndNotify() (status string, exitCode int, dur time.Duration, output string, notify <-chan struct{}) {
+func (j *Job) outputSliceAndNotify(fromOffset int) (status string, exitCode int, dur time.Duration, delta string, newLen int, notify <-chan struct{}) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	status = j.Status
@@ -82,7 +108,11 @@ func (j *Job) outputAndNotify() (status string, exitCode int, dur time.Duration,
 	} else {
 		dur = j.FinishedAt.Sub(j.StartedAt)
 	}
-	output = j.buf.String()
+	b := j.buf.Bytes()
+	newLen = len(b)
+	if fromOffset < len(b) {
+		delta = string(b[fromOffset:])
+	}
 	notify = j.notifyCh
 	return
 }
@@ -130,11 +160,12 @@ func (w jobWriter) Write(p []byte) (int, error) {
 // Runner executes commands on composed Target capabilities and supervises
 // detached RunningHandle jobs.
 type Runner struct {
-	mu         sync.RWMutex
-	jobs       map[string]*Job
-	nextJobID  int
-	runPrefix  string
-	sshCtrlDir string
+	mu          sync.RWMutex
+	jobs        map[string]*Job
+	nextJobID   int
+	runPrefix   string
+	sshCtrlDir  string
+	maxJobBytes int
 }
 
 func NewRunner(stateDir string) *Runner {
@@ -142,11 +173,24 @@ func NewRunner(stateDir string) *Runner {
 	_ = os.MkdirAll(ctrlDir, 0o700)
 	var b [3]byte
 	_, _ = rand.Read(b[:])
-	return &Runner{
-		jobs:       make(map[string]*Job),
-		runPrefix:  hex.EncodeToString(b[:]),
-		sshCtrlDir: ctrlDir,
+	maxBytes := DefaultMaxJobBytes
+	if v := os.Getenv("SEKI_MAX_OUTPUT_BYTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			maxBytes = n
+		}
 	}
+	return &Runner{
+		jobs:        make(map[string]*Job),
+		runPrefix:   hex.EncodeToString(b[:]),
+		sshCtrlDir:  ctrlDir,
+		maxJobBytes: maxBytes,
+	}
+}
+
+func (r *Runner) dropJob(id string) {
+	r.mu.Lock()
+	delete(r.jobs, id)
+	r.mu.Unlock()
 }
 
 // Close terminates all currently running background jobs owned by this Runner
@@ -251,7 +295,7 @@ func shellQuote(s string) string {
 }
 
 // startJob launches a command in its own process group and registers it in Runner.
-func (r *Runner) startJob(target *val.TargetVal, shellCmd string) (*Job, error) {
+func (r *Runner) startJob(target *val.TargetVal, shellCmd string, keepChunks bool) (*Job, error) {
 	jobCtx, cancel := context.WithCancel(context.Background())
 	cmd := r.buildCommand(jobCtx, target, shellCmd)
 
@@ -264,6 +308,8 @@ func (r *Runner) startJob(target *val.TargetVal, shellCmd string) (*Job, error) 
 		TargetDesc: target.Describe(),
 		StartedAt:  time.Now().UTC(),
 		Status:     "running",
+		maxBytes:   r.maxJobBytes,
+		keepChunks: keepChunks,
 		cmd:        cmd,
 		cancel:     cancel,
 		done:       make(chan struct{}),
@@ -330,7 +376,7 @@ func (r *Runner) killJob(job *Job, status string) {
 // returns partial LinesVal + ExitVal(timed_out). When allowFail is true,
 // non-zero exits return (LinesVal, ExitVal, nil) without halting the cell.
 func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
-	job, err := r.startJob(target, shellCmd)
+	job, err := r.startJob(target, shellCmd, onTimeout == "detach")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,6 +391,7 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 	select {
 	case <-job.done:
 		_, code, dur, out, stdout, stderr := job.snapshotStreams()
+		r.dropJob(job.ID)
 		ex := &val.ExitVal{Code: code, Duration: dur, Effect: effect}
 		lines := val.NewExecLines(out, stdout, stderr)
 		if code != 0 && !allowFail {
@@ -366,6 +413,7 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 		r.killJob(job, "timed_out")
 		<-job.done
 		_, code, dur, out, stdout, stderr := job.snapshotStreams()
+		r.dropJob(job.ID)
 		ex := &val.ExitVal{Code: code, Duration: dur, Effect: effect, TimedOut: true}
 		return val.NewExecLines(out, stdout, stderr), ex, fmt.Errorf("command timed out after %s on %s", timeout, target.Describe())
 
@@ -377,6 +425,7 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 			case <-job.done:
 			case <-time.After(500 * time.Millisecond):
 			}
+			r.dropJob(job.ID)
 		}
 		return nil, nil, fmt.Errorf("interrupted while running command on %s", target.Describe())
 	}
@@ -386,7 +435,7 @@ func (r *Runner) Exec(ctx context.Context, target *val.TargetVal, shellCmd strin
 // (or LinesVal if it finishes within timeout when timeout > 0).
 func (r *Runner) Run(ctx context.Context, target *val.TargetVal, shellCmd string, timeout time.Duration, onTimeout string, effect val.EffectClass, allowFail bool) (val.Value, *val.ExitVal, error) {
 	if timeout <= 0 {
-		job, err := r.startJob(target, shellCmd)
+		job, err := r.startJob(target, shellCmd, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -529,21 +578,48 @@ func (r *Runner) JobWaitFor(ctx context.Context, id, pattern string, timeout tim
 		)
 	}
 
-	for {
-		status, code, dur, out, notify := job.outputAndNotify()
-		for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-			if l != "" && re.MatchString(l) {
-				return makeRec(true, false, status, l, code, dur), nil
+	scanOffset := 0
+	scanDelta := func(delta string, eof bool) (string, int) {
+		if delta == "" {
+			return "", 0
+		}
+		consumed := 0
+		if !eof {
+			lastNL := strings.LastIndexByte(delta, '\n')
+			if lastNL < 0 {
+				// Partial line without newline yet; check for match anyway without advancing offset.
+				if re.MatchString(delta) {
+					return delta, 0
+				}
+				return "", 0
 			}
+			consumed = lastNL + 1
+			delta = delta[:lastNL]
+		} else {
+			consumed = len(delta)
+			delta = strings.TrimSuffix(delta, "\n")
+		}
+		for _, l := range strings.Split(delta, "\n") {
+			if l != "" && re.MatchString(l) {
+				return l, consumed
+			}
+		}
+		return "", consumed
+	}
+
+	for {
+		status, code, dur, delta, _, notify := job.outputSliceAndNotify(scanOffset)
+		if matchLine, adv := scanDelta(delta, false); matchLine != "" {
+			return makeRec(true, false, status, matchLine, code, dur), nil
+		} else {
+			scanOffset += adv
 		}
 		select {
 		case <-job.done:
-			// Final scan after EOF.
-			status, code, dur, out = job.snapshot()
-			for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-				if l != "" && re.MatchString(l) {
-					return makeRec(true, false, status, l, code, dur), nil
-				}
+			// Final scan of remaining bytes after EOF.
+			status, code, dur, delta, _, _ = job.outputSliceAndNotify(scanOffset)
+			if matchLine, _ := scanDelta(delta, true); matchLine != "" {
+				return makeRec(true, false, status, matchLine, code, dur), nil
 			}
 			return makeRec(false, false, status, "", code, dur), nil
 		default:
@@ -702,12 +778,24 @@ func (r *Runner) JobWaitAny(ctx context.Context, ids []string, pattern string, t
 				}
 				return
 			}
+			scanOffset := 0
 			for {
-				status, code, dur, out, notify := j.outputAndNotify()
-				for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-					if l != "" && re.MatchString(l) {
+				status, code, dur, delta, _, notify := j.outputSliceAndNotify(scanOffset)
+				if delta != "" {
+					if lastNL := strings.LastIndexByte(delta, '\n'); lastNL >= 0 {
+						for _, l := range strings.Split(delta[:lastNL], "\n") {
+							if l != "" && re.MatchString(l) {
+								select {
+								case winCh <- makeRec(j.ID, true, false, status, l, code, dur):
+								default:
+								}
+								return
+							}
+						}
+						scanOffset += lastNL + 1
+					} else if re.MatchString(delta) {
 						select {
-						case winCh <- makeRec(j.ID, true, false, status, l, code, dur):
+						case winCh <- makeRec(j.ID, true, false, status, delta, code, dur):
 						default:
 						}
 						return
@@ -715,8 +803,8 @@ func (r *Runner) JobWaitAny(ctx context.Context, ids []string, pattern string, t
 				}
 				select {
 				case <-j.done:
-					status, code, dur, out = j.snapshot()
-					for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+					status, code, dur, delta, _, _ = j.outputSliceAndNotify(scanOffset)
+					for _, l := range strings.Split(strings.TrimSuffix(delta, "\n"), "\n") {
 						if l != "" && re.MatchString(l) {
 							select {
 							case winCh <- makeRec(j.ID, true, false, status, l, code, dur):

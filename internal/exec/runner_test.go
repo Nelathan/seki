@@ -183,3 +183,25 @@ func TestRemoteStderrSeparationAndParityWithFakeSSH(t *testing.T) {
 		t.Fatalf("remote Grep mismatch: %+v", grepTbl.Rows)
 	}
 }
+
+func TestSyncExecDropsJobAndCapsOutput(t *testing.T) {
+	t.Setenv("SEKI_MAX_OUTPUT_BYTES", "1024")
+	r := NewRunner(t.TempDir())
+	target := val.LocalTargetAt(t.TempDir())
+	ctx := context.Background()
+
+	v, _, err := r.Exec(ctx, target, "seq 1 5000", 5*0+10_000_000_000, "kill", val.EffectReadonly, false)
+	if err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	lv := v.(*val.LinesVal)
+	if lv.Bytes > 1024 {
+		t.Fatalf("expected output capped at 1024 B, got %d B", lv.Bytes)
+	}
+	r.mu.RLock()
+	remaining := len(r.jobs)
+	r.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected completed sync Exec job to be removed from runner, found %d", remaining)
+	}
+}
